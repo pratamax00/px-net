@@ -1,0 +1,22 @@
+# Gradle & Build
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+.cxx/
+captures/
+
+# Signing & Secrets (Invarian PX Suite)
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p12
+keystore.properties
+
+# Design references & OS artifacts
+design/reff/
+.DS_Store
+Thumbs.db

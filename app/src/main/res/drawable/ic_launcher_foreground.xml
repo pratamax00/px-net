@@ -1,0 +1,43 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle inner border frame -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M24,18 L84,18 C87.3,18 90,20.7 90,24 L90,84 C90,87.3 87.3,90 84,90 L24,90 C20.7,90 18,87.3 18,84 L18,24 C18,20.7 20.7,18 24,18 Z"
+        android:strokeWidth="1.2"
+        android:strokeColor="#222222" />
+
+    <!-- Bold geometric PX monogram (positioned above NET wordmark) -->
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.86"
+        android:scaleY="0.86"
+        android:translateY="-7">
+        <path
+            android:fillColor="#FFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M24,33 L44,33 C51.5,33 55,37.5 55,44.5 C55,51.5 51.5,56 44,56 L33,56 L33,75 L24,75 Z M33,40.5 L42.5,40.5 C45.5,40.5 46.8,42 46.8,44.5 C46.8,47 45.5,48.5 42.5,48.5 L33,48.5 Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M55,33 L64.5,33 L84,75 L74.5,75 Z" />
+        <path
+            android:fillColor="#D4D4D8"
+            android:pathData="M74.5,33 L84,33 L75.8,50.6 L71.1,40.3 Z" />
+        <path
+            android:fillColor="#D4D4D8"
+            android:pathData="M63.2,57.4 L67.9,67.7 L64.5,75 L55,75 Z" />
+    </group>
+
+    <!-- Spaced-out NET wordmark centered at x=54 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M37,75 L37,68 L43,75 L43,68 M57,68 L51,68 L51,75 L57,75 M51,71.5 L55.8,71.5 M65,68 L71,68 M68,68 L68,75"
+        android:strokeWidth="1.75"
+        android:strokeColor="#D4D4D8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

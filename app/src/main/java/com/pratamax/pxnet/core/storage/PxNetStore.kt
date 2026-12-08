@@ -1,0 +1,356 @@
+package com.pratamax.pxnet.core.storage
+
+import android.content.Context
+import androidx.compose.runtime.Immutable
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+@Immutable
+data class DnsPreset(
+    val id: String,
+    val name: String,
+    val subtitle: String,
+    val dohUrl: String,
+    val fallbackIp: String
+)
+
+object DnsPresets {
+    val ALL: List<DnsPreset> = listOf(
+        DnsPreset(
+            id = "cloudflare",
+            name = "Cloudflare",
+            subtitle = "1.1.1.1 • Cepat & Privasi",
+            dohUrl = "https://cloudflare-dns.com/dns-query",
+            fallbackIp = "1.1.1.1"
+        ),
+        DnsPreset(
+            id = "adguard",
+            name = "AdGuard DNS",
+            subtitle = "Blokir Iklan & Tracker",
+            dohUrl = "https://dns.adguard-dns.com/dns-query",
+            fallbackIp = "94.140.14.14"
+        ),
+        DnsPreset(
+            id = "quad9",
+            name = "Quad9 Security",
+            subtitle = "9.9.9.9 • Anti Malware",
+            dohUrl = "https://dns.quad9.net/dns-query",
+            fallbackIp = "9.9.9.9"
+        ),
+        DnsPreset(
+            id = "cloudflare_family",
+            name = "Cloudflare Family",
+            subtitle = "1.1.1.3 • Anti Malware & Dewasa",
+            dohUrl = "https://family.cloudflare-dns.com/dns-query",
+            fallbackIp = "1.1.1.3"
+        ),
+        DnsPreset(
+            id = "google",
+            name = "Google DoH",
+            subtitle = "8.8.8.8 • Stabil Global",
+            dohUrl = "https://dns.google/dns-query",
+            fallbackIp = "8.8.8.8"
+        ),
+        DnsPreset(
+            id = "custom",
+            name = "Custom / Homeserver",
+            subtitle = "AdGuard Home / Pi-hole / DoH Kustom",
+            dohUrl = "",
+            fallbackIp = "1.1.1.1"
+        )
+    )
+
+    fun findById(id: String): DnsPreset = ALL.firstOrNull { it.id == id } ?: ALL.first()
+}
+
+@Immutable
+data class AppFirewallRule(
+    val blockWifi: Boolean = false,
+    val blockCellular: Boolean = false
+) {
+    val isAnyBlocked: Boolean get() = blockWifi || blockCellular
+}
+
+@Immutable
+data class RemoteBlocklistSource(
+    val id: String,
+    val name: String,
+    val url: String,
+    val enabled: Boolean = true,
+    val domainCount: Int = 0,
+    val lastUpdatedEpoch: Long = 0L
+)
+
+@Immutable
+data class WolDevice(
+    val id: String,
+    val name: String,
+    val macAddress: String,
+    val broadcastIp: String = "255.255.255.255",
+    val port: Int = 9
+)
+
+@Immutable
+data class PxNetConfig(
+    val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
+    val themeMode: String = "AMOLED",
+    val language: String = "id",
+    val adblockEnabled: Boolean = true,
+    val lockdownMode: Boolean = false,
+    val blockSystemApps: Boolean = false,
+    val dnsPresetId: String = "cloudflare",
+    val customDohUrl: String = "",
+    val customDnsIp: String = "",
+    val useCustomDnsIp: Boolean = false,
+    val appRules: Map<String, AppFirewallRule> = emptyMap(),
+    val allowlist: List<String> = emptyList(),
+    val denylist: List<String> = emptyList(),
+    val remoteBlocklists: List<RemoteBlocklistSource> = DEFAULT_BLOCKLISTS,
+    val wolDevices: List<WolDevice> = emptyList()
+) {
+    fun resolveActiveDohUrl(): String? {
+        if (dnsPresetId == "custom") {
+            if (useCustomDnsIp) return null
+            return customDohUrl.trim().takeIf { it.startsWith("https://") }
+        }
+        return DnsPresets.findById(dnsPresetId).dohUrl
+    }
+
+    fun resolveActiveUdpIp(): String {
+        if (dnsPresetId == "custom" && customDnsIp.isNotBlank()) {
+            return customDnsIp.trim()
+        }
+        return DnsPresets.findById(dnsPresetId).fallbackIp
+    }
+
+    companion object {
+        const val CURRENT_SCHEMA_VERSION = 1
+
+        val DEFAULT_BLOCKLISTS = listOf(
+            RemoteBlocklistSource(
+                id = "oisd_small",
+                name = "OISD Small (Ads & Trackers)",
+                url = "https://small.oisd.nl/domainswild2",
+                enabled = true
+            ),
+            RemoteBlocklistSource(
+                id = "adguard_dns",
+                name = "AdGuard DNS Filter",
+                url = "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt",
+                enabled = false
+            ),
+            RemoteBlocklistSource(
+                id = "stevenblack",
+                name = "StevenBlack Unified Hosts",
+                url = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+                enabled = false
+            )
+        )
+    }
+}
+
+class PxNetStore(context: Context) {
+    private val storeFile = File(context.filesDir, "px_net_store.json")
+    private val blocklistCacheFile = File(context.filesDir, "blocklist_cache.txt")
+
+    @Synchronized
+    fun load(): PxNetConfig {
+        if (!storeFile.exists()) return PxNetConfig()
+        return runCatching {
+            val raw = storeFile.readText(Charsets.UTF_8)
+            fromJson(raw)
+        }.getOrElse { PxNetConfig() }
+    }
+
+    @Synchronized
+    fun save(config: PxNetConfig) {
+        runCatching {
+            val tmp = File(storeFile.parentFile, "px_net_store.json.tmp")
+            tmp.writeText(toJson(config), Charsets.UTF_8)
+            if (storeFile.exists()) storeFile.delete()
+            tmp.renameTo(storeFile)
+        }
+    }
+
+    @Synchronized
+    fun saveBlocklistDomains(domains: Set<String>) {
+        runCatching {
+            blocklistCacheFile.writeText(domains.joinToString("\n"), Charsets.UTF_8)
+        }
+    }
+
+    @Synchronized
+    fun loadBlocklistDomains(): Set<String> {
+        if (!blocklistCacheFile.exists()) return emptySet()
+        return runCatching {
+            blocklistCacheFile.useLines(Charsets.UTF_8) { seq ->
+                seq.map { it.trim() }.filter { it.isNotEmpty() }.toHashSet()
+            }
+        }.getOrElse { emptySet() }
+    }
+
+    fun exportJson(config: PxNetConfig): String = toJson(config)
+
+    fun importJson(raw: String): Result<PxNetConfig> = runCatching {
+        val parsed = fromJson(raw)
+        save(parsed)
+        parsed
+    }
+
+    companion object {
+        fun toJson(config: PxNetConfig): String {
+            val root = JSONObject()
+            root.put("schemaVersion", PxNetConfig.CURRENT_SCHEMA_VERSION)
+            root.put("themeMode", config.themeMode)
+            root.put("language", config.language)
+            root.put("adblockEnabled", config.adblockEnabled)
+            root.put("lockdownMode", config.lockdownMode)
+            root.put("blockSystemApps", config.blockSystemApps)
+            root.put("dnsPresetId", config.dnsPresetId)
+            root.put("customDohUrl", config.customDohUrl)
+            root.put("customDnsIp", config.customDnsIp)
+            root.put("useCustomDnsIp", config.useCustomDnsIp)
+
+            val rulesObj = JSONObject()
+            config.appRules.forEach { (pkg, rule) ->
+                if (rule.isAnyBlocked) {
+                    val r = JSONObject()
+                    r.put("blockWifi", rule.blockWifi)
+                    r.put("blockCellular", rule.blockCellular)
+                    rulesObj.put(pkg, r)
+                }
+            }
+            root.put("appRules", rulesObj)
+
+            root.put("allowlist", JSONArray(config.allowlist))
+            root.put("denylist", JSONArray(config.denylist))
+
+            val blArr = JSONArray()
+            config.remoteBlocklists.forEach { src ->
+                val o = JSONObject()
+                o.put("id", src.id)
+                o.put("name", src.name)
+                o.put("url", src.url)
+                o.put("enabled", src.enabled)
+                o.put("domainCount", src.domainCount)
+                o.put("lastUpdatedEpoch", src.lastUpdatedEpoch)
+                blArr.put(o)
+            }
+            root.put("remoteBlocklists", blArr)
+
+            val wolArr = JSONArray()
+            config.wolDevices.forEach { d ->
+                val o = JSONObject()
+                o.put("id", d.id)
+                o.put("name", d.name)
+                o.put("macAddress", d.macAddress)
+                o.put("broadcastIp", d.broadcastIp)
+                o.put("port", d.port)
+                wolArr.put(o)
+            }
+            root.put("wolDevices", wolArr)
+
+            return root.toString(2)
+        }
+
+        fun fromJson(raw: String): PxNetConfig {
+            val root = JSONObject(raw)
+            val rulesMap = mutableMapOf<String, AppFirewallRule>()
+            val rulesObj = root.optJSONObject("appRules")
+            if (rulesObj != null) {
+                val keys = rulesObj.keys()
+                while (keys.hasNext()) {
+                    val pkg = keys.next()
+                    val r = rulesObj.optJSONObject(pkg) ?: continue
+                    val rule = AppFirewallRule(
+                        blockWifi = r.optBoolean("blockWifi", false),
+                        blockCellular = r.optBoolean("blockCellular", false)
+                    )
+                    if (rule.isAnyBlocked) {
+                        rulesMap[pkg] = rule
+                    }
+                }
+            }
+
+            val allowlist = mutableListOf<String>()
+            val allowArr = root.optJSONArray("allowlist")
+            if (allowArr != null) {
+                for (i in 0 until allowArr.length()) {
+                    val item = allowArr.optString(i, "").trim().lowercase()
+                    if (item.isNotEmpty() && !allowlist.contains(item)) allowlist.add(item)
+                }
+            }
+
+            val denylist = mutableListOf<String>()
+            val denyArr = root.optJSONArray("denylist")
+            if (denyArr != null) {
+                for (i in 0 until denyArr.length()) {
+                    val item = denyArr.optString(i, "").trim().lowercase()
+                    if (item.isNotEmpty() && !denylist.contains(item)) denylist.add(item)
+                }
+            }
+
+            val blocklists = mutableListOf<RemoteBlocklistSource>()
+            val blArr = root.optJSONArray("remoteBlocklists")
+            if (blArr != null && blArr.length() > 0) {
+                for (i in 0 until blArr.length()) {
+                    val o = blArr.optJSONObject(i) ?: continue
+                    val id = o.optString("id", "").ifBlank { "bl_$i" }
+                    val name = o.optString("name", id)
+                    val url = o.optString("url", "")
+                    if (url.isNotBlank()) {
+                        blocklists.add(
+                            RemoteBlocklistSource(
+                                id = id,
+                                name = name,
+                                url = url,
+                                enabled = o.optBoolean("enabled", true),
+                                domainCount = o.optInt("domainCount", 0),
+                                lastUpdatedEpoch = o.optLong("lastUpdatedEpoch", 0L)
+                            )
+                        )
+                    }
+                }
+            }
+
+            val wolDevices = mutableListOf<WolDevice>()
+            val wolArr = root.optJSONArray("wolDevices")
+            if (wolArr != null) {
+                for (i in 0 until wolArr.length()) {
+                    val o = wolArr.optJSONObject(i) ?: continue
+                    val mac = o.optString("macAddress", "").trim()
+                    if (mac.isNotEmpty()) {
+                        wolDevices.add(
+                            WolDevice(
+                                id = o.optString("id", "wol_$i"),
+                                name = o.optString("name", "Server"),
+                                macAddress = mac,
+                                broadcastIp = o.optString("broadcastIp", "255.255.255.255"),
+                                port = o.optInt("port", 9)
+                            )
+                        )
+                    }
+                }
+            }
+
+            return PxNetConfig(
+                schemaVersion = root.optInt("schemaVersion", PxNetConfig.CURRENT_SCHEMA_VERSION),
+                themeMode = root.optString("themeMode", "AMOLED"),
+                language = root.optString("language", "id"),
+                adblockEnabled = root.optBoolean("adblockEnabled", true),
+                lockdownMode = root.optBoolean("lockdownMode", false),
+                blockSystemApps = root.optBoolean("blockSystemApps", false),
+                dnsPresetId = root.optString("dnsPresetId", "cloudflare"),
+                customDohUrl = root.optString("customDohUrl", ""),
+                customDnsIp = root.optString("customDnsIp", ""),
+                useCustomDnsIp = root.optBoolean("useCustomDnsIp", false),
+                appRules = rulesMap,
+                allowlist = allowlist,
+                denylist = denylist,
+                remoteBlocklists = if (blocklists.isNotEmpty()) blocklists else PxNetConfig.DEFAULT_BLOCKLISTS,
+                wolDevices = wolDevices
+            )
+        }
+    }
+}
