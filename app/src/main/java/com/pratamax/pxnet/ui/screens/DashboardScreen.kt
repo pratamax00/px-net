@@ -43,6 +43,7 @@ import com.pratamax.pxnet.core.storage.PxNetConfig
 import com.pratamax.pxnet.core.updater.ReleaseInfo
 import com.pratamax.pxnet.core.vpn.ActiveNetworkType
 import com.pratamax.pxnet.core.vpn.VpnRuntimeState
+import com.pratamax.pxnet.core.vpn.VpnStateHolder
 import com.pratamax.pxnet.ui.components.FloatingUpdateBanner
 import com.pratamax.pxnet.ui.components.PxCard
 import com.pratamax.pxnet.ui.components.PxCompactLogo
@@ -59,7 +60,10 @@ fun DashboardScreen(
     isDownloadingUpdate: Boolean,
     downloadProgress: Float,
     onToggleVpn: () -> Unit,
+    onPauseVpn: (Int) -> Unit,
+    onResumeVpn: () -> Unit,
     onToggleAdblock: (Boolean) -> Unit,
+    onToggleAntiBypass: (Boolean) -> Unit,
     onToggleLockdown: (Boolean) -> Unit,
     onSelectDnsPreset: (String) -> Unit,
     onOpenSettings: () -> Unit,
@@ -92,7 +96,7 @@ fun DashboardScreen(
                             color = PxColors.TextPrimary
                         )
                         val netText = when (vpnState.activeNetwork) {
-                            ActiveNetworkType.WIFI -> "Wi-Fi"
+                            ActiveNetworkType.WIFI -> if (vpnState.homeProfileActive) "Wi-Fi Rumah" else "Wi-Fi"
                             ActiveNetworkType.CELLULAR -> "Cellular"
                             ActiveNetworkType.OTHER -> "Network"
                             ActiveNetworkType.OFFLINE -> "Offline"
@@ -129,65 +133,122 @@ fun DashboardScreen(
             }
         }
 
-        // Master Protection Card
+        // Master Protection Card + Temporary Pause Bar
         item {
-            val active = vpnState.isRunning
-            val borderColor = if (active) PxColors.RunningBorder else PxColors.Border
+            val active = vpnState.isRunning && !vpnState.isPaused
+            val paused = vpnState.isRunning && vpnState.isPaused
+            val borderColor = when {
+                paused -> PxColors.Warning
+                active -> PxColors.RunningBorder
+                else -> PxColors.Border
+            }
+            val dotColor = when {
+                paused -> PxColors.Warning
+                active -> PxColors.RunningGreen
+                else -> PxColors.TextMuted
+            }
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(onClick = onToggleVpn),
+                    .clickable(onClick = { if (paused) onResumeVpn() else onToggleVpn() }),
                 shape = RoundedCornerShape(18.dp),
                 color = PxColors.Surface,
                 border = BorderStroke(1.2.dp, borderColor)
             ) {
-                Row(
-                    modifier = Modifier.padding(18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(9.dp)
-                                    .clip(CircleShape)
-                                    .background(if (active) PxColors.RunningGreen else PxColors.TextMuted)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(9.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = when {
+                                        paused -> "Dijeda Sementara"
+                                        active -> s.protectionActive
+                                        else -> s.protectionInactive
+                                    },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontSize = 17.sp,
+                                    color = PxColors.TextPrimary
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = if (active) s.protectionActive else s.protectionInactive,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontSize = 17.sp,
-                                color = PxColors.TextPrimary
+                                text = when {
+                                    paused -> "Ketuk untuk langsung melanjutkan proteksi"
+                                    active -> "↓ ${VpnStateHolder.formatSpeed(vpnState.downloadBytesPerSec)}  •  ↑ ${VpnStateHolder.formatSpeed(vpnState.uploadBytesPerSec)}"
+                                    else -> s.tapToStart
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (active) PxColors.RunningGreen else PxColors.TextSecondary
                             )
                         }
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = if (active) s.tapToStop else s.tapToStart,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = PxColors.TextSecondary
-                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(54.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        paused -> PxColors.Warning
+                                        active -> PxColors.RunningGreen
+                                        else -> PxColors.SurfaceElevated
+                                    }
+                                )
+                                .border(
+                                    1.dp,
+                                    if (active || paused) dotColor else PxColors.Border,
+                                    CircleShape
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = PxIcons.Power,
+                                contentDescription = "Toggle",
+                                tint = if (active || paused) PxColors.OnPrimary else PxColors.TextPrimary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
                     }
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(56.dp)
-                            .clip(CircleShape)
-                            .background(if (active) PxColors.RunningGreen else PxColors.SurfaceElevated)
-                            .border(
-                                1.dp,
-                                if (active) PxColors.RunningGreen else PxColors.Border,
-                                CircleShape
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = PxIcons.Power,
-                            contentDescription = "Toggle",
-                            tint = if (active) PxColors.OnPrimary else PxColors.TextPrimary,
-                            modifier = Modifier.size(26.dp)
-                        )
+
+                    // Quick Temporary Pause Pills when active
+                    if (active) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Jeda:",
+                                fontSize = 11.sp,
+                                color = PxColors.TextMuted
+                            )
+                            listOf(5 to "5m", 15 to "15m", 60 to "1j").forEach { (mins, lbl) ->
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = PxColors.SurfaceElevated,
+                                    border = BorderStroke(1.dp, PxColors.Border),
+                                    modifier = Modifier.clickable { onPauseVpn(mins) }
+                                ) {
+                                    Text(
+                                        text = lbl,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = PxColors.TextPrimary,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -233,7 +294,7 @@ fun DashboardScreen(
             }
         }
 
-        // Quick Controls (Adblock + Lockdown)
+        // Quick Controls (Adblock + Anti-Bypass + Lockdown)
         item {
             PxCard {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -271,6 +332,33 @@ fun DashboardScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
+                                text = "Anti-Bypass DoH/Canary",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = PxColors.TextPrimary
+                            )
+                            Text(
+                                text = "Cegah browser/app melewati filter DNS PX-Net",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = PxColors.TextMuted
+                            )
+                        }
+                        Switch(
+                            checked = config.antiBypassEnabled,
+                            onCheckedChange = onToggleAntiBypass,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PxColors.OnPrimary,
+                                checkedTrackColor = PxColors.RunningGreen
+                            )
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
                                 text = s.lockdownModeLabel,
                                 style = MaterialTheme.typography.titleMedium,
                                 color = PxColors.TextPrimary
@@ -289,6 +377,40 @@ fun DashboardScreen(
                                 checkedTrackColor = PxColors.Warning
                             )
                         )
+                    }
+                }
+            }
+        }
+
+        // Top Blocked Trackers Analytics (when available)
+        if (vpnState.topBlockedDomains.isNotEmpty()) {
+            item {
+                PxSectionTitle("TOP TRACKER DIBLOKIR")
+                PxCard {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        vpnState.topBlockedDomains.take(5).forEach { top ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = top.domain,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = PxColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "${top.count}×",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = PxColors.Destructive
+                                )
+                            }
+                        }
                     }
                 }
             }

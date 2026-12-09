@@ -4,16 +4,21 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.TrafficStats
 import android.net.VpnService
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import com.pratamax.pxnet.MainActivity
 import com.pratamax.pxnet.R
 import com.pratamax.pxnet.core.storage.DnsPresets
@@ -21,8 +26,11 @@ import com.pratamax.pxnet.core.storage.PxNetConfig
 import com.pratamax.pxnet.core.storage.PxNetStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -33,14 +41,23 @@ class PxNetVpnService : VpnService() {
 
     private lateinit var store: PxNetStore
     private val filterEngine = DomainFilterEngine()
-    private val dnsForwarder = DnsForwarder { socket -> protect(socket) }
+    private val dnsForwarder = DnsForwarder(
+        protectDatagram = { socket -> protect(socket) },
+        protectTcp = { socket -> protect(socket) }
+    )
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private val isRunning = AtomicBoolean(false)
+    private val isPaused = AtomicBoolean(false)
+    private val isScreenOff = AtomicBoolean(false)
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val dnsExecutor = Executors.newFixedThreadPool(6)
     private var tunReaderThread: Thread? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var screenReceiver: BroadcastReceiver? = null
+    private var speedJob: Job? = null
+    private var pauseTimerJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -56,9 +73,18 @@ class PxNetVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             ACTION_RELOAD -> {
-                if (isRunning.get()) {
+                if (isRunning.get() && !isPaused.get()) {
                     reloadAndRebuildTunnel()
                 }
+                return START_STICKY
+            }
+            ACTION_PAUSE -> {
+                val minutes = intent.getIntExtra(EXTRA_PAUSE_MINUTES, 5).coerceIn(1, 180)
+                pauseVpn(minutes)
+                return START_STICKY
+            }
+            ACTION_RESUME -> {
+                resumeVpn()
                 return START_STICKY
             }
             else -> {
@@ -81,13 +107,19 @@ class PxNetVpnService : VpnService() {
     }
 
     private fun startVpn() {
+        pauseTimerJob?.cancel()
+        isPaused.set(false)
+        isScreenOff.set(!isDeviceInteractive())
+
         val config = store.load()
         val cachedRemoteDomains = store.loadBlocklistDomains()
-        filterEngine.updateRules(config, cachedRemoteDomains)
-        dnsForwarder.updateUpstream(config)
-
         val netType = detectActiveNetwork()
-        val blockedCount = establishTunnel(config, netType)
+        val ssid = if (netType == ActiveNetworkType.WIFI) detectWifiSsid() else ""
+
+        filterEngine.updateRules(config, cachedRemoteDomains)
+        dnsForwarder.updateUpstream(config, ssid)
+
+        val blockedCount = establishTunnel(config, netType, isScreenOff.get())
         if (vpnInterface == null) {
             stopSelf()
             return
@@ -95,38 +127,91 @@ class PxNetVpnService : VpnService() {
 
         isRunning.set(true)
         registerNetworkMonitor()
+        registerScreenReceiver()
+        startSpeedMonitor()
 
-        val dnsLabel = resolveDnsDisplayLabel(config)
+        val homeMatched = config.isHomeWifiMatched(ssid)
+        val dnsLabel = resolveDnsDisplayLabel(config, homeMatched)
         VpnStateHolder.updateState {
             it.copy(
                 isRunning = true,
+                isPaused = false,
+                pausedUntilMs = 0L,
                 startedAtMs = if (it.startedAtMs == 0L) System.currentTimeMillis() else it.startedAtMs,
                 activeNetwork = netType,
+                currentWifiSsid = ssid,
+                homeProfileActive = homeMatched,
+                screenOffActive = isScreenOff.get(),
                 activeDnsLabel = dnsLabel,
                 blockedAppsCount = blockedCount,
                 totalBlocklistDomains = filterEngine.totalBlocklistSize()
             )
         }
 
-        startForeground(NOTIFICATION_ID, buildNotification(dnsLabel, blockedCount))
+        startForeground(NOTIFICATION_ID, buildNotification(dnsLabel, blockedCount, 0L, 0L, paused = false))
+        PxNetTileService.requestSync(applicationContext)
         startTunLoop()
     }
 
+    private fun pauseVpn(minutes: Int) {
+        if (!isRunning.get()) return
+        pauseTimerJob?.cancel()
+        isPaused.set(true)
+        stopTunLoopOnly()
+        val untilMs = System.currentTimeMillis() + minutes * 60_000L
+
+        VpnStateHolder.updateState {
+            it.copy(
+                isPaused = true,
+                pausedUntilMs = untilMs,
+                downloadBytesPerSec = 0L,
+                uploadBytesPerSec = 0L
+            )
+        }
+
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(
+            NOTIFICATION_ID,
+            buildNotification("Dijeda ${minutes}m", 0, 0L, 0L, paused = true)
+        )
+        PxNetTileService.requestSync(applicationContext)
+
+        pauseTimerJob = serviceScope.launch {
+            delay(minutes * 60_000L)
+            if (isPaused.get()) {
+                resumeVpn()
+            }
+        }
+    }
+
+    private fun resumeVpn() {
+        pauseTimerJob?.cancel()
+        isPaused.set(false)
+        startVpn()
+    }
+
     private fun reloadAndRebuildTunnel() {
+        if (isPaused.get()) return
         val config = store.load()
         val cachedRemoteDomains = store.loadBlocklistDomains()
-        filterEngine.updateRules(config, cachedRemoteDomains)
-        dnsForwarder.updateUpstream(config)
-
         val netType = detectActiveNetwork()
+        val ssid = if (netType == ActiveNetworkType.WIFI) detectWifiSsid() else ""
+
+        filterEngine.updateRules(config, cachedRemoteDomains)
+        dnsForwarder.updateUpstream(config, ssid)
+
         stopTunLoopOnly()
-        val blockedCount = establishTunnel(config, netType)
-        val dnsLabel = resolveDnsDisplayLabel(config)
+        val blockedCount = establishTunnel(config, netType, isScreenOff.get())
+        val homeMatched = config.isHomeWifiMatched(ssid)
+        val dnsLabel = resolveDnsDisplayLabel(config, homeMatched)
 
         VpnStateHolder.updateState {
             it.copy(
                 isRunning = vpnInterface != null,
                 activeNetwork = netType,
+                currentWifiSsid = ssid,
+                homeProfileActive = homeMatched,
+                screenOffActive = isScreenOff.get(),
                 activeDnsLabel = dnsLabel,
                 blockedAppsCount = blockedCount,
                 totalBlocklistDomains = filterEngine.totalBlocklistSize()
@@ -134,22 +219,35 @@ class PxNetVpnService : VpnService() {
         }
 
         if (vpnInterface != null) {
+            val st = VpnStateHolder.state.value
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.notify(NOTIFICATION_ID, buildNotification(dnsLabel, blockedCount))
+            nm.notify(
+                NOTIFICATION_ID,
+                buildNotification(dnsLabel, blockedCount, st.downloadBytesPerSec, st.uploadBytesPerSec, paused = false)
+            )
             startTunLoop()
         }
     }
 
     private fun stopVpn() {
+        pauseTimerJob?.cancel()
+        speedJob?.cancel()
         isRunning.set(false)
+        isPaused.set(false)
         unregisterNetworkMonitor()
+        unregisterScreenReceiver()
         stopTunLoopOnly()
         VpnStateHolder.updateState {
             it.copy(
                 isRunning = false,
-                startedAtMs = 0L
+                isPaused = false,
+                pausedUntilMs = 0L,
+                startedAtMs = 0L,
+                downloadBytesPerSec = 0L,
+                uploadBytesPerSec = 0L
             )
         }
+        PxNetTileService.requestSync(applicationContext)
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
@@ -160,49 +258,28 @@ class PxNetVpnService : VpnService() {
         vpnInterface = null
     }
 
-    private fun establishTunnel(config: PxNetConfig, netType: ActiveNetworkType): Int {
+    private fun establishTunnel(config: PxNetConfig, netType: ActiveNetworkType, screenOff: Boolean): Int {
         runCatching { vpnInterface?.close() }
         vpnInterface = null
 
-        val blockedPackages = computeBlockedPackages(config, netType)
+        val blockedPackages = computeBlockedPackages(config, netType, screenOff)
 
         val builder = Builder()
             .setSession("PX-Net")
             .setMtu(1500)
             .addAddress(VPN_ADDRESS, 32)
             .addDnsServer(VPN_DNS_ADDRESS)
-            // Always route virtual DNS server through TUN for DNS filtering & DoH
             .addRoute(VPN_DNS_ADDRESS, 32)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)
         }
 
-        // Prevent self-loop
+        // Always exclude PX-Net to avoid packet loop
         runCatching { builder.addDisallowedApplication(packageName) }
 
-        // If user has blocked apps, route 0.0.0.0/0 into TUN and disallow all non-blocked apps
-        // so allowed apps keep 100% native speed while blocked apps get blackholed.
-        // Note: When we only want DNS interception for allowed apps + full block for blocked apps,
-        // Android VpnService Builder allows either allowlist OR disallowlist (not both).
-        // Therefore:
-        // - If there are blocked apps: we add 0.0.0.0/0 ONLY if we use disallowlist for non-blocked?
-        //   Wait: if we disallow non-blocked apps, their DNS won't hit TUN!
-        //   Better Hybrid approach:
-        //   Keep ALL apps (except PX-Net) inside VPN so EVERY app gets DNS Adblock & DoH!
-        //   For blocked apps, route 0.0.0.0/0 only when lockdown/firewall-strict is active, OR
-        //   use per-app DNS NXDOMAIN / blackhole when firewall blocks an app?
-        //   Even cleaner: when blockedPackages is non-empty AND lockdownMode is active, route 0.0.0.0/0
-        //   for blocked apps (addAllowedApplication for blocked apps) if adblock is off, OR
-        //   in hybrid mode: keep all apps on TUN DNS (route VPN_DNS_ADDRESS/32), and if user blocks
-        //   apps via firewall, apply 0.0.0.0/0 via addAllowedApplication when they want strict IP block.
-        //   Let's support BOTH cleanly:
-        //   - When blockedPackages is empty -> route VPN_DNS_ADDRESS/32, disallow PX-Net -> 100% apps get DoH + Adblock + 0% speed loss!
-        //   - When blockedPackages is non-empty -> if adblockEnabled is false, addAllowedApplication(blocked) + route 0.0.0.0/0 (strict blackhole).
-        //   - When both adblockEnabled AND blockedPackages are active -> keep VPN_DNS_ADDRESS/32 for all apps (disallow PX-Net) so DNS Adblock + DoH works globally, AND also block via route 0.0.0.0/0 if lockdownMode is enabled.
         if (config.lockdownMode && blockedPackages.isNotEmpty()) {
             builder.addRoute("0.0.0.0", 0)
-            // Disallow PX-Net (already done) + any explicitly allowed apps
             val allInstalled = queryAllPackagesSafe()
             for (pkg in allInstalled) {
                 if (pkg != packageName && !blockedPackages.contains(pkg)) {
@@ -231,7 +308,7 @@ class PxNetVpnService : VpnService() {
             val output = FileOutputStream(fd)
             val packetBuf = ByteArray(32767)
 
-            while (isRunning.get() && !Thread.currentThread().isInterrupted) {
+            while (isRunning.get() && !isPaused.get() && !Thread.currentThread().isInterrupted) {
                 val len = try {
                     input.read(packetBuf)
                 } catch (_: Exception) {
@@ -260,12 +337,41 @@ class PxNetVpnService : VpnService() {
         val startMs = System.currentTimeMillis()
         val decision = filterEngine.evaluate(parsed.domain)
 
-        if (decision != FilterDecision.ALLOWED) {
+        // Local DNS Rewrite (e.g. jellyfin.home -> 192.168.31.254)
+        if (decision == FilterDecision.REWRITE) {
+            val targetIp = filterEngine.findRewriteIp(parsed.domain)
+            val synthetic = if (targetIp != null && parsed.queryType == 1) {
+                DnsPacketCodec.buildARecordDnsPayload(parsed, targetIp)
+            } else {
+                null
+            }
+            if (synthetic != null) {
+                val responsePacket = DnsPacketCodec.buildIpv4UdpResponse(parsed, synthetic)
+                writePacketSafe(output, responsePacket, writeLock)
+                VpnStateHolder.recordQuery(
+                    domain = parsed.domain,
+                    queryType = parsed.queryTypeLabel,
+                    status = DnsQueryStatus.REWRITE,
+                    latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L),
+                    reason = "Rewrite → $targetIp"
+                )
+                return
+            }
+        }
+
+        if (decision == FilterDecision.BLOCKED_DENYLIST ||
+            decision == FilterDecision.BLOCKED_ADBLOCK ||
+            decision == FilterDecision.BLOCKED_ANTIBYPASS
+        ) {
             val nxPayload = DnsPacketCodec.buildNxDomainDnsPayload(parsed.dnsPayload)
             val responsePacket = DnsPacketCodec.buildIpv4UdpResponse(parsed, nxPayload)
             writePacketSafe(output, responsePacket, writeLock)
 
-            val reason = if (decision == FilterDecision.BLOCKED_DENYLIST) "Denylist" else "AdBlock"
+            val reason = when (decision) {
+                FilterDecision.BLOCKED_DENYLIST -> "Denylist"
+                FilterDecision.BLOCKED_ANTIBYPASS -> "Anti-Bypass"
+                else -> "AdBlock"
+            }
             VpnStateHolder.recordQuery(
                 domain = parsed.domain,
                 queryType = parsed.queryTypeLabel,
@@ -301,27 +407,56 @@ class PxNetVpnService : VpnService() {
 
     private fun writePacketSafe(output: FileOutputStream, packet: ByteArray, lock: Any) {
         synchronized(lock) {
-            runCatching {
-                output.write(packet)
+            runCatching { output.write(packet) }
+        }
+    }
+
+    private fun startSpeedMonitor() {
+        speedJob?.cancel()
+        speedJob = serviceScope.launch {
+            var prevRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
+            var prevTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
+            var tickCount = 0
+
+            while (isActive && isRunning.get()) {
+                delay(2_000L)
+                if (isPaused.get()) continue
+                val curRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
+                val curTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
+                val dlSpeed = ((curRx - prevRx).coerceAtLeast(0L)) / 2L
+                val ulSpeed = ((curTx - prevTx).coerceAtLeast(0L)) / 2L
+                prevRx = curRx
+                prevTx = curTx
+
+                VpnStateHolder.updateState {
+                    it.copy(downloadBytesPerSec = dlSpeed, uploadBytesPerSec = ulSpeed)
+                }
+
+                // Refresh notification every 4 seconds to avoid notification spam
+                tickCount++
+                if (tickCount % 2 == 0) {
+                    val st = VpnStateHolder.state.value
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(
+                        NOTIFICATION_ID,
+                        buildNotification(st.activeDnsLabel, st.blockedAppsCount, dlSpeed, ulSpeed, paused = false)
+                    )
+                }
             }
         }
     }
 
-    private fun computeBlockedPackages(config: PxNetConfig, netType: ActiveNetworkType): Set<String> {
+    private fun computeBlockedPackages(
+        config: PxNetConfig,
+        netType: ActiveNetworkType,
+        screenOff: Boolean
+    ): Set<String> {
         val blocked = HashSet<String>()
         if (config.lockdownMode) {
             val all = queryAllPackagesSafe()
             for (pkg in all) {
                 if (pkg == packageName) continue
                 val rule = config.appRules[pkg]
-                // In lockdown mode, block unless explicitly unblocked on active net?
-                // Keep intuitive semantics: block all except apps without block flag if user hasn't marked allow;
-                // Here: apps NOT marked blocked in appRules are blocked in lockdown unless user marks them allowed.
-                // Simpler & predictable: block all installed packages except PX-Net and packages with explicit allow
-                // represented by appRules[pkg] == null? No, standard UX: in lockdown, ALL apps are blocked except
-                // apps that are NOT blocked? Better: in lockdown, block all packages where rule != null is blocked,
-                // plus any package not explicitly whitelisted. For v0.1.0, block all apps when lockdownMode=true
-                // except PX-Net.
                 if (rule == null || rule.isAnyBlocked) {
                     blocked.add(pkg)
                 }
@@ -331,14 +466,56 @@ class PxNetVpnService : VpnService() {
 
         config.appRules.forEach { (pkg, rule) ->
             if (pkg == packageName) return@forEach
-            val shouldBlock = when (netType) {
+            val blockedByNet = when (netType) {
                 ActiveNetworkType.WIFI -> rule.blockWifi
                 ActiveNetworkType.CELLULAR -> rule.blockCellular
                 else -> rule.blockWifi && rule.blockCellular
             }
-            if (shouldBlock) blocked.add(pkg)
+            val blockedByScreen = screenOff && rule.blockScreenOff
+            if (blockedByNet || blockedByScreen) blocked.add(pkg)
         }
         return blocked
+    }
+
+    private fun registerScreenReceiver() {
+        unregisterScreenReceiver()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        if (isScreenOff.compareAndSet(false, true) && isRunning.get() && !isPaused.get()) {
+                            serviceScope.launch { reloadAndRebuildTunnel() }
+                        }
+                    }
+                    Intent.ACTION_SCREEN_ON -> {
+                        if (isScreenOff.compareAndSet(true, false) && isRunning.get() && !isPaused.get()) {
+                            serviceScope.launch { reloadAndRebuildTunnel() }
+                        }
+                    }
+                }
+            }
+        }
+        screenReceiver = receiver
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(receiver, filter)
+        }
+    }
+
+    private fun unregisterScreenReceiver() {
+        val rec = screenReceiver ?: return
+        runCatching { unregisterReceiver(rec) }
+        screenReceiver = null
+    }
+
+    private fun isDeviceInteractive(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        return pm?.isInteractive ?: true
     }
 
     private fun queryAllPackagesSafe(): List<String> {
@@ -366,6 +543,15 @@ class PxNetVpnService : VpnService() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun detectWifiSsid(): String {
+        return runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val raw = wm?.connectionInfo?.ssid ?: ""
+            if (raw.isBlank() || raw == "<unknown ssid>") "" else raw.trim('"')
+        }.getOrDefault("")
+    }
+
     private fun registerNetworkMonitor() {
         unregisterNetworkMonitor()
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -376,10 +562,10 @@ class PxNetVpnService : VpnService() {
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> ActiveNetworkType.CELLULAR
                     else -> ActiveNetworkType.OTHER
                 }
-                if (newType != VpnStateHolder.state.value.activeNetwork && isRunning.get()) {
-                    serviceScope.launch {
-                        reloadAndRebuildTunnel()
-                    }
+                val newSsid = if (newType == ActiveNetworkType.WIFI) detectWifiSsid() else ""
+                val st = VpnStateHolder.state.value
+                if ((newType != st.activeNetwork || newSsid != st.currentWifiSsid) && isRunning.get() && !isPaused.get()) {
+                    serviceScope.launch { reloadAndRebuildTunnel() }
                 }
             }
         }
@@ -397,17 +583,20 @@ class PxNetVpnService : VpnService() {
         networkCallback = null
     }
 
-    private fun resolveDnsDisplayLabel(config: PxNetConfig): String {
+    private fun resolveDnsDisplayLabel(config: PxNetConfig, homeMatched: Boolean): String {
+        if (homeMatched) {
+            return "Home (${config.homeWifiDnsIp})"
+        }
         if (config.dnsPresetId == "custom") {
-            return if (config.useCustomDnsIp && config.customDnsIp.isNotBlank()) {
-                "DNS ${config.customDnsIp}"
-            } else if (config.customDohUrl.isNotBlank()) {
-                "Custom DoH"
-            } else {
-                "Custom DNS"
+            return when {
+                config.useCustomDnsIp && config.customDnsIp.isNotBlank() -> "DNS ${config.customDnsIp}"
+                config.dnsProtocol.equals("DOT", ignoreCase = true) && config.customDotHost.isNotBlank() -> "Custom DoT"
+                config.customDohUrl.isNotBlank() -> "Custom DoH"
+                else -> "Custom DNS"
             }
         }
-        return DnsPresets.findById(config.dnsPresetId).name
+        val proto = config.dnsProtocol.uppercase()
+        return "${DnsPresets.findById(config.dnsPresetId).name} ($proto)"
     }
 
     private fun createNotificationChannel() {
@@ -417,7 +606,7 @@ class PxNetVpnService : VpnService() {
                 "PX-Net Protection",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Status aktif Firewall & DNS AdBlocker PX-Net"
+                description = "Status aktif Firewall, DNS Filter & Speed Meter PX-Net"
                 setShowBadge(false)
             }
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -425,7 +614,13 @@ class PxNetVpnService : VpnService() {
         }
     }
 
-    private fun buildNotification(dnsLabel: String, blockedApps: Int): Notification {
+    private fun buildNotification(
+        dnsLabel: String,
+        blockedApps: Int,
+        dlSpeed: Long,
+        ulSpeed: Long,
+        paused: Boolean
+    ): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -438,6 +633,12 @@ class PxNetVpnService : VpnService() {
             Intent(this, PxNetVpnService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val resumeIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, PxNetVpnService::class.java).apply { action = ACTION_RESUME },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
 
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
@@ -446,22 +647,38 @@ class PxNetVpnService : VpnService() {
             Notification.Builder(this)
         }
 
-        return builder
+        val title = if (paused) "PX-Net Dijeda • $dnsLabel" else "PX-Net • $dnsLabel"
+        val body = if (paused) {
+            "Proteksi dijeda sementara. Ketuk Lanjutkan untuk mengaktifkan kembali."
+        } else {
+            "↓ ${VpnStateHolder.formatSpeed(dlSpeed)}  ↑ ${VpnStateHolder.formatSpeed(ulSpeed)} • $blockedApps app dibatasi"
+        }
+
+        builder
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("PX-Net Aktif • $dnsLabel")
-            .setContentText("Firewall & DNS Filter berjalan ($blockedApps app dibatasi)")
+            .setContentTitle(title)
+            .setContentText(body)
             .setContentIntent(openIntent)
             .setOngoing(true)
-            .addAction(
-                Notification.Action.Builder(null as android.graphics.drawable.Icon?, "Matikan", stopIntent).build()
+
+        if (paused) {
+            builder.addAction(
+                Notification.Action.Builder(null as android.graphics.drawable.Icon?, "Lanjutkan", resumeIntent).build()
             )
-            .build()
+        }
+        builder.addAction(
+            Notification.Action.Builder(null as android.graphics.drawable.Icon?, "Matikan", stopIntent).build()
+        )
+        return builder.build()
     }
 
     companion object {
         const val ACTION_START = "com.pratamax.pxnet.action.START"
         const val ACTION_STOP = "com.pratamax.pxnet.action.STOP"
         const val ACTION_RELOAD = "com.pratamax.pxnet.action.RELOAD"
+        const val ACTION_PAUSE = "com.pratamax.pxnet.action.PAUSE"
+        const val ACTION_RESUME = "com.pratamax.pxnet.action.RESUME"
+        const val EXTRA_PAUSE_MINUTES = "extra_pause_minutes"
 
         private const val VPN_ADDRESS = "10.111.222.1"
         private const val VPN_DNS_ADDRESS = "10.111.222.2"
@@ -479,6 +696,19 @@ class PxNetVpnService : VpnService() {
 
         fun stop(context: Context) {
             val intent = Intent(context, PxNetVpnService::class.java).apply { action = ACTION_STOP }
+            context.startService(intent)
+        }
+
+        fun pause(context: Context, minutes: Int) {
+            val intent = Intent(context, PxNetVpnService::class.java).apply {
+                action = ACTION_PAUSE
+                putExtra(EXTRA_PAUSE_MINUTES, minutes)
+            }
+            context.startService(intent)
+        }
+
+        fun resume(context: Context) {
+            val intent = Intent(context, PxNetVpnService::class.java).apply { action = ACTION_RESUME }
             context.startService(intent)
         }
 

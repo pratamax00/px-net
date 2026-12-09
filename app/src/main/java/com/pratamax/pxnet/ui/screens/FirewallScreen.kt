@@ -52,18 +52,24 @@ import com.pratamax.pxnet.ui.components.PxIcons
 import com.pratamax.pxnet.ui.theme.PxColors
 import com.pratamax.pxnet.ui.theme.PxStr
 
+enum class FirewallToggleType {
+    WIFI,
+    CELLULAR,
+    SCREEN_OFF
+}
+
 @Composable
 fun FirewallScreen(
     config: PxNetConfig,
     appRepository: InstalledAppRepository,
-    onToggleAppRule: (packageName: String, toggleWifi: Boolean) -> Unit,
+    onToggleAppRule: (packageName: String, toggleType: FirewallToggleType) -> Unit,
     onAllowAll: () -> Unit
 ) {
     val s = PxStr.current
     var apps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
     var query by remember { mutableStateOf("") }
-    var filterMode by remember { mutableStateOf("ALL") } // ALL, BLOCKED, SYSTEM
+    var filterMode by remember { mutableStateOf("ALL") }
 
     LaunchedEffect(Unit) {
         isLoading = true
@@ -97,11 +103,18 @@ fun FirewallScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                text = s.navFirewall,
-                style = MaterialTheme.typography.headlineSmall,
-                color = PxColors.TextPrimary
-            )
+            Column {
+                Text(
+                    text = s.navFirewall,
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = PxColors.TextPrimary
+                )
+                Text(
+                    text = "Wi-Fi • Seluler • Layar Mati",
+                    fontSize = 11.sp,
+                    color = PxColors.TextMuted
+                )
+            }
             if (config.appRules.any { it.value.isAnyBlocked }) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -182,8 +195,9 @@ fun FirewallScreen(
                         app = app,
                         rule = rule,
                         appRepository = appRepository,
-                        onToggleWifi = { onToggleAppRule(app.packageName, true) },
-                        onToggleCellular = { onToggleAppRule(app.packageName, false) }
+                        onToggleWifi = { onToggleAppRule(app.packageName, FirewallToggleType.WIFI) },
+                        onToggleCellular = { onToggleAppRule(app.packageName, FirewallToggleType.CELLULAR) },
+                        onToggleScreenOff = { onToggleAppRule(app.packageName, FirewallToggleType.SCREEN_OFF) }
                     )
                 }
             }
@@ -197,7 +211,8 @@ private fun FirewallAppRow(
     rule: AppFirewallRule,
     appRepository: InstalledAppRepository,
     onToggleWifi: () -> Unit,
-    onToggleCellular: () -> Unit
+    onToggleCellular: () -> Unit,
+    onToggleScreenOff: () -> Unit
 ) {
     val iconBitmap = remember(app.packageName) { appRepository.getAppIcon(app.packageName) }
 
@@ -219,13 +234,13 @@ private fun FirewallAppRow(
                     bitmap = iconBitmap.asImageBitmap(),
                     contentDescription = app.label,
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(36.dp)
                         .clip(RoundedCornerShape(10.dp))
                 )
             } else {
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(36.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(PxColors.SurfaceElevated),
                     contentAlignment = Alignment.Center
@@ -238,66 +253,74 @@ private fun FirewallAppRow(
                 }
             }
 
-            Spacer(modifier = Modifier.width(12.dp))
+            Spacer(modifier = Modifier.width(10.dp))
 
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = app.label,
                     style = MaterialTheme.typography.titleMedium,
+                    fontSize = 14.sp,
                     color = PxColors.TextPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = app.packageName,
-                    fontSize = 11.sp,
+                    fontSize = 10.sp,
                     color = PxColors.TextMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
 
-            Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width(6.dp))
 
-            // Wi-Fi toggle pill
+            // Wi-Fi toggle
             Surface(
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(9.dp),
                 color = if (rule.blockWifi) PxColors.Destructive.copy(alpha = 0.16f) else PxColors.SurfaceElevated,
-                border = BorderStroke(
-                    1.dp,
-                    if (rule.blockWifi) PxColors.Destructive else PxColors.Border
-                ),
+                border = BorderStroke(1.dp, if (rule.blockWifi) PxColors.Destructive else PxColors.Border),
                 modifier = Modifier.clickable(onClick = onToggleWifi)
             ) {
                 Icon(
                     imageVector = PxIcons.Wifi,
                     contentDescription = "Wi-Fi",
                     tint = if (rule.blockWifi) PxColors.Destructive else PxColors.RunningGreen,
-                    modifier = Modifier
-                        .padding(8.dp)
-                        .size(18.dp)
+                    modifier = Modifier.padding(7.dp).size(16.dp)
                 )
             }
 
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(5.dp))
 
-            // Cellular toggle pill
+            // Cellular toggle
             Surface(
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(9.dp),
                 color = if (rule.blockCellular) PxColors.Destructive.copy(alpha = 0.16f) else PxColors.SurfaceElevated,
-                border = BorderStroke(
-                    1.dp,
-                    if (rule.blockCellular) PxColors.Destructive else PxColors.Border
-                ),
+                border = BorderStroke(1.dp, if (rule.blockCellular) PxColors.Destructive else PxColors.Border),
                 modifier = Modifier.clickable(onClick = onToggleCellular)
             ) {
                 Icon(
                     imageVector = PxIcons.Cellular,
                     contentDescription = "Cellular",
                     tint = if (rule.blockCellular) PxColors.Destructive else PxColors.RunningGreen,
-                    modifier = Modifier
-                        .padding(8.dp)
-                        .size(18.dp)
+                    modifier = Modifier.padding(7.dp).size(16.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.width(5.dp))
+
+            // Screen-Off toggle
+            Surface(
+                shape = RoundedCornerShape(9.dp),
+                color = if (rule.blockScreenOff) PxColors.Warning.copy(alpha = 0.16f) else PxColors.SurfaceElevated,
+                border = BorderStroke(1.dp, if (rule.blockScreenOff) PxColors.Warning else PxColors.Border),
+                modifier = Modifier.clickable(onClick = onToggleScreenOff)
+            ) {
+                Icon(
+                    imageVector = PxIcons.ScreenOff,
+                    contentDescription = "Screen Off",
+                    tint = if (rule.blockScreenOff) PxColors.Warning else PxColors.TextMuted,
+                    modifier = Modifier.padding(7.dp).size(16.dp)
                 )
             }
         }

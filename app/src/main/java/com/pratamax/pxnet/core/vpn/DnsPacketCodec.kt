@@ -1,8 +1,11 @@
 package com.pratamax.pxnet.core.vpn
 
+import java.net.Inet4Address
+import java.net.InetAddress
+
 /**
  * Pure-Kotlin IPv4 + UDP + DNS packet parser and response builder.
- * Handles DNS queries intercepted from the local TUN interface.
+ * Supports NXDOMAIN blocking and synthetic A-record DNS Rewrites.
  */
 object DnsPacketCodec {
 
@@ -14,7 +17,8 @@ object DnsPacketCodec {
         val dnsPayload: ByteArray,
         val transactionId: Int,
         val domain: String,
-        val queryType: Int
+        val queryType: Int,
+        val questionEndOffset: Int
     ) {
         val queryTypeLabel: String
             get() = when (queryType) {
@@ -31,9 +35,6 @@ object DnsPacketCodec {
             }
     }
 
-    /**
-     * Parses a raw IPv4 packet from TUN. Returns null if not an IPv4 UDP port-53 DNS query.
-     */
     fun parseIpv4UdpDns(packet: ByteArray, length: Int): ParsedUdpDnsPacket? {
         if (length < 28) return null
         val version = (packet[0].toInt() ushr 4) and 0x0F
@@ -43,7 +44,7 @@ object DnsPacketCodec {
         if (ihl < 20 || length < ihl + 8) return null
 
         val protocol = packet[9].toInt() and 0xFF
-        if (protocol != 17) return null // 17 = UDP
+        if (protocol != 17) return null // UDP
 
         val srcIp = packet.copyOfRange(12, 16)
         val dstIp = packet.copyOfRange(16, 20)
@@ -68,6 +69,7 @@ object DnsPacketCodec {
 
         val (domain, nextOffset) = parseDomainName(dnsPayload, 12) ?: return null
         val qType = if (nextOffset + 2 <= dnsPayload.size) readUInt16(dnsPayload, nextOffset) else 1
+        val questionEnd = (nextOffset + 4).coerceAtMost(dnsPayload.size)
 
         return ParsedUdpDnsPacket(
             srcIp = srcIp,
@@ -77,34 +79,61 @@ object DnsPacketCodec {
             dnsPayload = dnsPayload,
             transactionId = txId,
             domain = domain.lowercase().trimEnd('.'),
-            queryType = qType
+            queryType = qType,
+            questionEndOffset = questionEnd
         )
     }
 
-    /**
-     * Builds an NXDOMAIN DNS response payload matching the original query.
-     */
     fun buildNxDomainDnsPayload(queryPayload: ByteArray): ByteArray {
         val resp = queryPayload.copyOf()
         if (resp.size >= 12) {
-            // QR=1 (response), RD=1 (preserve), RA=1, RCODE=3 (NXDOMAIN)
             val reqRd = resp[2].toInt() and 0x01
             resp[2] = (0x80 or reqRd).toByte()
             resp[3] = 0x83.toByte()
-            // ANCOUNT = 0, NSCOUNT = 0, ARCOUNT = 0
-            resp[6] = 0
-            resp[7] = 0
-            resp[8] = 0
-            resp[9] = 0
-            resp[10] = 0
-            resp[11] = 0
+            resp[6] = 0; resp[7] = 0
+            resp[8] = 0; resp[9] = 0
+            resp[10] = 0; resp[11] = 0
         }
         return resp
     }
 
     /**
-     * Wraps a DNS response payload back into an IPv4 + UDP packet with swapped src/dst.
+     * Builds a synthetic DNS A-record response for Local DNS Rewrites (e.g. jellyfin.home -> 192.168.31.254).
      */
+    fun buildARecordDnsPayload(parsed: ParsedUdpDnsPacket, targetIpv4: String): ByteArray? {
+        val addr = runCatching { InetAddress.getByName(targetIpv4) }.getOrNull() as? Inet4Address ?: return null
+        val ipBytes = addr.address
+        if (ipBytes.size != 4) return null
+
+        val qEnd = parsed.questionEndOffset.coerceAtLeast(12).coerceAtMost(parsed.dnsPayload.size)
+        // Header + Question + 16-byte Answer (name ptr 2 + type 2 + class 2 + ttl 4 + rdlen 2 + ipv4 4)
+        val out = ByteArray(qEnd + 16)
+        System.arraycopy(parsed.dnsPayload, 0, out, 0, qEnd)
+
+        val reqRd = out[2].toInt() and 0x01
+        out[2] = (0x84 or reqRd).toByte() // QR=1, AA=1, preserve RD
+        out[3] = 0x80.toByte() // RA=1, RCODE=0 (NOERROR)
+        writeUInt16(out, 4, 1) // QDCOUNT = 1
+        writeUInt16(out, 6, 1) // ANCOUNT = 1
+        writeUInt16(out, 8, 0)
+        writeUInt16(out, 10, 0)
+
+        var off = qEnd
+        writeUInt16(out, off, 0xC00C) // Pointer to domain at offset 12
+        off += 2
+        writeUInt16(out, off, 1) // TYPE A
+        off += 2
+        writeUInt16(out, off, 1) // CLASS IN
+        off += 2
+        // TTL = 120s
+        out[off] = 0; out[off + 1] = 0; out[off + 2] = 0; out[off + 3] = 120.toByte()
+        off += 4
+        writeUInt16(out, off, 4) // RDLENGTH = 4
+        off += 2
+        System.arraycopy(ipBytes, 0, out, off, 4)
+        return out
+    }
+
     fun buildIpv4UdpResponse(
         original: ParsedUdpDnsPacket,
         dnsResponsePayload: ByteArray
@@ -114,31 +143,28 @@ object DnsPacketCodec {
         val totalLen = ipHeaderLen + udpHeaderLen + dnsResponsePayload.size
         val out = ByteArray(totalLen)
 
-        // IPv4 Header
-        out[0] = 0x45.toByte() // Version 4, IHL 5
+        out[0] = 0x45.toByte()
         out[1] = 0x00
         writeUInt16(out, 2, totalLen)
-        writeUInt16(out, 4, original.transactionId and 0xFFFF) // Identification
-        out[6] = 0x40.toByte() // Don't Fragment
+        writeUInt16(out, 4, original.transactionId and 0xFFFF)
+        out[6] = 0x40.toByte()
         out[7] = 0x00
-        out[8] = 64.toByte() // TTL
-        out[9] = 17.toByte() // Protocol UDP
-        out[10] = 0 // Checksum placeholder
+        out[8] = 64.toByte()
+        out[9] = 17.toByte()
+        out[10] = 0
         out[11] = 0
 
-        // Swap src and dst IP
         System.arraycopy(original.dstIp, 0, out, 12, 4)
         System.arraycopy(original.srcIp, 0, out, 16, 4)
 
         val ipChecksum = computeChecksum(out, 0, ipHeaderLen)
         writeUInt16(out, 10, ipChecksum)
 
-        // UDP Header
         val udpLen = udpHeaderLen + dnsResponsePayload.size
         writeUInt16(out, ipHeaderLen, original.dstPort)
         writeUInt16(out, ipHeaderLen + 2, original.srcPort)
         writeUInt16(out, ipHeaderLen + 4, udpLen)
-        writeUInt16(out, ipHeaderLen + 6, 0) // Checksum computed below
+        writeUInt16(out, ipHeaderLen + 6, 0)
 
         System.arraycopy(dnsResponsePayload, 0, out, ipHeaderLen + udpHeaderLen, dnsResponsePayload.size)
 
@@ -148,9 +174,6 @@ object DnsPacketCodec {
         return out
     }
 
-    /**
-     * Extracts minimum TTL (in seconds) from a DNS response packet, clamped to [30, 600].
-     */
     fun extractMinTtlSeconds(dnsResponse: ByteArray): Long {
         if (dnsResponse.size < 12) return 60L
         val qdCount = readUInt16(dnsResponse, 4)
@@ -160,7 +183,7 @@ object DnsPacketCodec {
         var offset = 12
         for (i in 0 until qdCount) {
             val (_, next) = parseDomainName(dnsResponse, offset) ?: return 60L
-            offset = next + 4 // QTYPE + QCLASS
+            offset = next + 4
             if (offset > dnsResponse.size) return 60L
         }
 
@@ -246,7 +269,6 @@ object DnsPacketCodec {
         dstIp: ByteArray
     ): Int {
         var sum = 0L
-        // Pseudo-header: srcIp + dstIp + protocol(17) + udpLength
         sum += ((srcIp[0].toInt() and 0xFF) shl 8) or (srcIp[1].toInt() and 0xFF)
         sum += ((srcIp[2].toInt() and 0xFF) shl 8) or (srcIp[3].toInt() and 0xFF)
         sum += ((dstIp[0].toInt() and 0xFF) shl 8) or (dstIp[1].toInt() and 0xFF)

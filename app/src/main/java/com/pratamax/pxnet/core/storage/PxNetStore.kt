@@ -12,6 +12,7 @@ data class DnsPreset(
     val name: String,
     val subtitle: String,
     val dohUrl: String,
+    val dotHost: String,
     val fallbackIp: String
 )
 
@@ -22,6 +23,7 @@ object DnsPresets {
             name = "Cloudflare",
             subtitle = "1.1.1.1 • Cepat & Privasi",
             dohUrl = "https://cloudflare-dns.com/dns-query",
+            dotHost = "1dot1dot1dot1.cloudflare-dns.com",
             fallbackIp = "1.1.1.1"
         ),
         DnsPreset(
@@ -29,6 +31,7 @@ object DnsPresets {
             name = "AdGuard DNS",
             subtitle = "Blokir Iklan & Tracker",
             dohUrl = "https://dns.adguard-dns.com/dns-query",
+            dotHost = "dns.adguard-dns.com",
             fallbackIp = "94.140.14.14"
         ),
         DnsPreset(
@@ -36,6 +39,7 @@ object DnsPresets {
             name = "Quad9 Security",
             subtitle = "9.9.9.9 • Anti Malware",
             dohUrl = "https://dns.quad9.net/dns-query",
+            dotHost = "dns.quad9.net",
             fallbackIp = "9.9.9.9"
         ),
         DnsPreset(
@@ -43,20 +47,23 @@ object DnsPresets {
             name = "Cloudflare Family",
             subtitle = "1.1.1.3 • Anti Malware & Dewasa",
             dohUrl = "https://family.cloudflare-dns.com/dns-query",
+            dotHost = "family.cloudflare-dns.com",
             fallbackIp = "1.1.1.3"
         ),
         DnsPreset(
             id = "google",
-            name = "Google DoH",
+            name = "Google DNS",
             subtitle = "8.8.8.8 • Stabil Global",
             dohUrl = "https://dns.google/dns-query",
+            dotHost = "dns.google",
             fallbackIp = "8.8.8.8"
         ),
         DnsPreset(
             id = "custom",
             name = "Custom / Homeserver",
-            subtitle = "AdGuard Home / Pi-hole / DoH Kustom",
+            subtitle = "AdGuard Home / Pi-hole / DoH / DoT",
             dohUrl = "",
+            dotHost = "",
             fallbackIp = "1.1.1.1"
         )
     )
@@ -67,9 +74,10 @@ object DnsPresets {
 @Immutable
 data class AppFirewallRule(
     val blockWifi: Boolean = false,
-    val blockCellular: Boolean = false
+    val blockCellular: Boolean = false,
+    val blockScreenOff: Boolean = false
 ) {
-    val isAnyBlocked: Boolean get() = blockWifi || blockCellular
+    val isAnyBlocked: Boolean get() = blockWifi || blockCellular || blockScreenOff
 }
 
 @Immutable
@@ -80,6 +88,12 @@ data class RemoteBlocklistSource(
     val enabled: Boolean = true,
     val domainCount: Int = 0,
     val lastUpdatedEpoch: Long = 0L
+)
+
+@Immutable
+data class DnsRewriteRule(
+    val domain: String,
+    val targetIp: String
 )
 
 @Immutable
@@ -97,19 +111,31 @@ data class PxNetConfig(
     val themeMode: String = "AMOLED",
     val language: String = "id",
     val adblockEnabled: Boolean = true,
+    val antiBypassEnabled: Boolean = true,
     val lockdownMode: Boolean = false,
     val blockSystemApps: Boolean = false,
+    val autoStartOnBoot: Boolean = false,
+    val autoSyncBlocklist: Boolean = true,
+    val dnsProtocol: String = "DOH", // DOH | DOT | UDP
     val dnsPresetId: String = "cloudflare",
     val customDohUrl: String = "",
+    val customDotHost: String = "",
     val customDnsIp: String = "",
     val useCustomDnsIp: Boolean = false,
+    val homeWifiEnabled: Boolean = false,
+    val homeWifiSsid: String = "",
+    val homeWifiDnsIp: String = "",
     val appRules: Map<String, AppFirewallRule> = emptyMap(),
     val allowlist: List<String> = emptyList(),
     val denylist: List<String> = emptyList(),
+    val dnsRewrites: List<DnsRewriteRule> = emptyList(),
     val remoteBlocklists: List<RemoteBlocklistSource> = DEFAULT_BLOCKLISTS,
     val wolDevices: List<WolDevice> = emptyList()
 ) {
     fun resolveActiveDohUrl(): String? {
+        if (dnsProtocol.equals("UDP", ignoreCase = true) || dnsProtocol.equals("DOT", ignoreCase = true)) {
+            return null
+        }
         if (dnsPresetId == "custom") {
             if (useCustomDnsIp) return null
             return customDohUrl.trim().takeIf { it.startsWith("https://") }
@@ -117,15 +143,40 @@ data class PxNetConfig(
         return DnsPresets.findById(dnsPresetId).dohUrl
     }
 
-    fun resolveActiveUdpIp(): String {
+    fun resolveActiveDotHost(): String? {
+        if (!dnsProtocol.equals("DOT", ignoreCase = true)) return null
+        if (dnsPresetId == "custom") {
+            if (useCustomDnsIp) return null
+            return customDotHost.trim().takeIf { it.isNotEmpty() }
+        }
+        return DnsPresets.findById(dnsPresetId).dotHost.takeIf { it.isNotEmpty() }
+    }
+
+    fun resolveActiveUdpIp(currentWifiSsid: String? = null): String {
+        if (homeWifiEnabled &&
+            homeWifiSsid.isNotBlank() &&
+            homeWifiDnsIp.isNotBlank() &&
+            !currentWifiSsid.isNullOrBlank() &&
+            currentWifiSsid.trim('"').equals(homeWifiSsid.trim(), ignoreCase = true)
+        ) {
+            return homeWifiDnsIp.trim()
+        }
         if (dnsPresetId == "custom" && customDnsIp.isNotBlank()) {
             return customDnsIp.trim()
         }
         return DnsPresets.findById(dnsPresetId).fallbackIp
     }
 
+    fun isHomeWifiMatched(currentWifiSsid: String?): Boolean {
+        return homeWifiEnabled &&
+            homeWifiSsid.isNotBlank() &&
+            homeWifiDnsIp.isNotBlank() &&
+            !currentWifiSsid.isNullOrBlank() &&
+            currentWifiSsid.trim('"').equals(homeWifiSsid.trim(), ignoreCase = true)
+    }
+
     companion object {
-        const val CURRENT_SCHEMA_VERSION = 1
+        const val CURRENT_SCHEMA_VERSION = 2
 
         val DEFAULT_BLOCKLISTS = listOf(
             RemoteBlocklistSource(
@@ -205,12 +256,20 @@ class PxNetStore(context: Context) {
             root.put("themeMode", config.themeMode)
             root.put("language", config.language)
             root.put("adblockEnabled", config.adblockEnabled)
+            root.put("antiBypassEnabled", config.antiBypassEnabled)
             root.put("lockdownMode", config.lockdownMode)
             root.put("blockSystemApps", config.blockSystemApps)
+            root.put("autoStartOnBoot", config.autoStartOnBoot)
+            root.put("autoSyncBlocklist", config.autoSyncBlocklist)
+            root.put("dnsProtocol", config.dnsProtocol)
             root.put("dnsPresetId", config.dnsPresetId)
             root.put("customDohUrl", config.customDohUrl)
+            root.put("customDotHost", config.customDotHost)
             root.put("customDnsIp", config.customDnsIp)
             root.put("useCustomDnsIp", config.useCustomDnsIp)
+            root.put("homeWifiEnabled", config.homeWifiEnabled)
+            root.put("homeWifiSsid", config.homeWifiSsid)
+            root.put("homeWifiDnsIp", config.homeWifiDnsIp)
 
             val rulesObj = JSONObject()
             config.appRules.forEach { (pkg, rule) ->
@@ -218,6 +277,7 @@ class PxNetStore(context: Context) {
                     val r = JSONObject()
                     r.put("blockWifi", rule.blockWifi)
                     r.put("blockCellular", rule.blockCellular)
+                    r.put("blockScreenOff", rule.blockScreenOff)
                     rulesObj.put(pkg, r)
                 }
             }
@@ -225,6 +285,15 @@ class PxNetStore(context: Context) {
 
             root.put("allowlist", JSONArray(config.allowlist))
             root.put("denylist", JSONArray(config.denylist))
+
+            val rwArr = JSONArray()
+            config.dnsRewrites.forEach { rw ->
+                val o = JSONObject()
+                o.put("domain", rw.domain)
+                o.put("targetIp", rw.targetIp)
+                rwArr.put(o)
+            }
+            root.put("dnsRewrites", rwArr)
 
             val blArr = JSONArray()
             config.remoteBlocklists.forEach { src ->
@@ -265,7 +334,8 @@ class PxNetStore(context: Context) {
                     val r = rulesObj.optJSONObject(pkg) ?: continue
                     val rule = AppFirewallRule(
                         blockWifi = r.optBoolean("blockWifi", false),
-                        blockCellular = r.optBoolean("blockCellular", false)
+                        blockCellular = r.optBoolean("blockCellular", false),
+                        blockScreenOff = r.optBoolean("blockScreenOff", false)
                     )
                     if (rule.isAnyBlocked) {
                         rulesMap[pkg] = rule
@@ -288,6 +358,19 @@ class PxNetStore(context: Context) {
                 for (i in 0 until denyArr.length()) {
                     val item = denyArr.optString(i, "").trim().lowercase()
                     if (item.isNotEmpty() && !denylist.contains(item)) denylist.add(item)
+                }
+            }
+
+            val rewrites = mutableListOf<DnsRewriteRule>()
+            val rwArr = root.optJSONArray("dnsRewrites")
+            if (rwArr != null) {
+                for (i in 0 until rwArr.length()) {
+                    val o = rwArr.optJSONObject(i) ?: continue
+                    val dom = o.optString("domain", "").trim().lowercase()
+                    val ip = o.optString("targetIp", "").trim()
+                    if (dom.isNotEmpty() && ip.isNotEmpty()) {
+                        rewrites.add(DnsRewriteRule(dom, ip))
+                    }
                 }
             }
 
@@ -339,15 +422,24 @@ class PxNetStore(context: Context) {
                 themeMode = root.optString("themeMode", "AMOLED"),
                 language = root.optString("language", "id"),
                 adblockEnabled = root.optBoolean("adblockEnabled", true),
+                antiBypassEnabled = root.optBoolean("antiBypassEnabled", true),
                 lockdownMode = root.optBoolean("lockdownMode", false),
                 blockSystemApps = root.optBoolean("blockSystemApps", false),
+                autoStartOnBoot = root.optBoolean("autoStartOnBoot", false),
+                autoSyncBlocklist = root.optBoolean("autoSyncBlocklist", true),
+                dnsProtocol = root.optString("dnsProtocol", "DOH"),
                 dnsPresetId = root.optString("dnsPresetId", "cloudflare"),
                 customDohUrl = root.optString("customDohUrl", ""),
+                customDotHost = root.optString("customDotHost", ""),
                 customDnsIp = root.optString("customDnsIp", ""),
                 useCustomDnsIp = root.optBoolean("useCustomDnsIp", false),
+                homeWifiEnabled = root.optBoolean("homeWifiEnabled", false),
+                homeWifiSsid = root.optString("homeWifiSsid", ""),
+                homeWifiDnsIp = root.optString("homeWifiDnsIp", ""),
                 appRules = rulesMap,
                 allowlist = allowlist,
                 denylist = denylist,
+                dnsRewrites = rewrites,
                 remoteBlocklists = if (blocklists.isNotEmpty()) blocklists else PxNetConfig.DEFAULT_BLOCKLISTS,
                 wolDevices = wolDevices
             )

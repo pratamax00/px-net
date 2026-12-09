@@ -1,5 +1,7 @@
 package com.pratamax.pxnet.core.tools
 
+import android.content.Context
+import android.net.wifi.WifiManager
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -8,11 +10,16 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
+import java.net.URL
+import java.security.cert.X509Certificate
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.HttpsURLConnection
 
 @Immutable
 data class PingResult(
@@ -48,6 +55,30 @@ data class LanDeviceItem(
     val ip: String,
     val hostname: String,
     val rttMs: Long
+)
+
+@Immutable
+data class WifiAnalyzerInfo(
+    val ssid: String,
+    val localIp: String,
+    val gatewayIp: String,
+    val rssiDbm: Int,
+    val linkSpeedMbps: Int,
+    val frequencyMhz: Int,
+    val bandLabel: String,
+    val publicIp: String
+)
+
+@Immutable
+data class HttpSslResult(
+    val url: String,
+    val statusCode: Int,
+    val latencyMs: Long,
+    val tlsProtocol: String,
+    val sslIssuer: String,
+    val sslDaysRemaining: Long?,
+    val serverHeader: String,
+    val error: String? = null
 )
 
 object NetworkToolkit {
@@ -146,6 +177,115 @@ object NetworkToolkit {
         }.getOrNull()
     }
 
+    @Suppress("DEPRECATION")
+    suspend fun inspectWifiNetwork(context: Context): WifiAnalyzerInfo = withContext(Dispatchers.IO) {
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val info = runCatching { wm?.connectionInfo }.getOrNull()
+        val dhcp = runCatching { wm?.dhcpInfo }.getOrNull()
+
+        val rawSsid = info?.ssid ?: ""
+        val ssid = if (rawSsid.isBlank() || rawSsid == "<unknown ssid>") "Wi-Fi / Tidak Terdeteksi" else rawSsid.trim('"')
+        val rssi = info?.rssi ?: -127
+        val speed = info?.linkSpeed ?: 0
+        val freq = info?.frequency ?: 0
+        val band = when {
+            freq in 2400..2500 -> "2.4 GHz"
+            freq in 4900..5900 -> "5 GHz"
+            freq > 5900 -> "6 GHz"
+            else -> "-"
+        }
+        val gwInt = dhcp?.gateway ?: 0
+        val gateway = if (gwInt != 0) intToIpv4(gwInt) else "-"
+        val localIp = getLocalIpv4Address() ?: "-"
+        val publicIp = fetchPublicIp()
+
+        WifiAnalyzerInfo(
+            ssid = ssid,
+            localIp = localIp,
+            gatewayIp = gateway,
+            rssiDbm = rssi,
+            linkSpeedMbps = speed,
+            frequencyMhz = freq,
+            bandLabel = band,
+            publicIp = publicIp
+        )
+    }
+
+    suspend fun fetchPublicIp(): String = withContext(Dispatchers.IO) {
+        runCatching {
+            val conn = (URL("https://api.ipify.org").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 4_000
+                readTimeout = 4_000
+                setRequestProperty("User-Agent", "PX-Net/0.2.0")
+            }
+            val ip = conn.inputStream.bufferedReader().use { it.readText().trim() }
+            conn.disconnect()
+            ip.ifBlank { "-" }
+        }.getOrDefault("-")
+    }
+
+    suspend fun inspectHttpSsl(rawInput: String): HttpSslResult = withContext(Dispatchers.IO) {
+        val clean = rawInput.trim()
+        if (clean.isEmpty()) {
+            return@withContext HttpSslResult("", 0, 0L, "-", "-", null, "-", "URL kosong")
+        }
+        val urlStr = if (clean.startsWith("http://") || clean.startsWith("https://")) clean else "https://$clean"
+        val start = System.currentTimeMillis()
+        try {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = 6_000
+                readTimeout = 6_000
+                setRequestProperty("User-Agent", "PX-Net/0.2.0")
+            }
+            val code = conn.responseCode
+            val latency = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            val server = conn.getHeaderField("Server") ?: "-"
+
+            var tlsProto = "HTTP (Plain)"
+            var issuer = "-"
+            var daysLeft: Long? = null
+
+            if (conn is HttpsURLConnection) {
+                tlsProto = runCatching { conn.cipherSuite }.getOrDefault("TLS")
+                val certs = runCatching { conn.serverCertificates }.getOrNull()
+                val leaf = certs?.firstOrNull() as? X509Certificate
+                if (leaf != null) {
+                    issuer = leaf.issuerX500Principal.name
+                        .split(",")
+                        .firstOrNull { it.trim().startsWith("O=") || it.trim().startsWith("CN=") }
+                        ?.substringAfter("=")
+                        ?: leaf.issuerX500Principal.name
+                    val diffMs = leaf.notAfter.time - System.currentTimeMillis()
+                    daysLeft = TimeUnit.MILLISECONDS.toDays(diffMs)
+                }
+            }
+            conn.disconnect()
+
+            HttpSslResult(
+                url = urlStr,
+                statusCode = code,
+                latencyMs = latency,
+                tlsProtocol = tlsProto,
+                sslIssuer = issuer,
+                sslDaysRemaining = daysLeft,
+                serverHeader = server
+            )
+        } catch (e: Exception) {
+            HttpSslResult(
+                url = urlStr,
+                statusCode = 0,
+                latencyMs = System.currentTimeMillis() - start,
+                tlsProtocol = "-",
+                sslIssuer = "-",
+                sslDaysRemaining = null,
+                serverHeader = "-",
+                error = e.message ?: "Gagal menghubungi endpoint"
+            )
+        }
+    }
+
     suspend fun scanLocalSubnet(onProgress: (Float) -> Unit = {}): List<LanDeviceItem> =
         withContext(Dispatchers.IO) {
             val localIp = getLocalIpv4Address() ?: return@withContext emptyList()
@@ -154,8 +294,6 @@ object NetworkToolkit {
             val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
             val found = mutableListOf<LanDeviceItem>()
 
-            // Scan in batches of 32 hosts for fast parallel sweep
-            var done = 0
             for (batchStart in 1..254 step 32) {
                 val batchEnd = (batchStart + 31).coerceAtMost(254)
                 val batchResults = coroutineScope {
@@ -176,8 +314,7 @@ object NetworkToolkit {
                     }.awaitAll().filterNotNull()
                 }
                 found.addAll(batchResults)
-                done = batchEnd
-                onProgress(done / 254f)
+                onProgress(batchEnd / 254f)
             }
             found.sortedBy { it.ip.substringAfterLast('.').toIntOrNull() ?: 0 }
         }
@@ -211,6 +348,10 @@ object NetworkToolkit {
         return ByteArray(6) { idx ->
             hex[idx].toInt(16).toByte()
         }
+    }
+
+    private fun intToIpv4(ip: Int): String {
+        return "${ip and 0xFF}.${(ip ushr 8) and 0xFF}.${(ip ushr 16) and 0xFF}.${(ip ushr 24) and 0xFF}"
     }
 
     private fun tryTcpReach(host: String, port: Int, timeoutMs: Int): Boolean {

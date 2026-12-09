@@ -30,10 +30,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pratamax.pxnet.core.storage.AppFirewallRule
+import com.pratamax.pxnet.core.storage.DnsRewriteRule
 import com.pratamax.pxnet.core.storage.PxNetConfig
 import com.pratamax.pxnet.core.storage.PxNetStore
 import com.pratamax.pxnet.core.updater.GitHubUpdater
 import com.pratamax.pxnet.core.updater.ReleaseInfo
+import com.pratamax.pxnet.core.vpn.BlocklistSyncJobService
 import com.pratamax.pxnet.core.vpn.DomainFilterEngine
 import com.pratamax.pxnet.core.vpn.VpnStateHolder
 import com.pratamax.pxnet.data.InstalledAppRepository
@@ -42,6 +44,7 @@ import com.pratamax.pxnet.ui.components.PxSplashScreen
 import com.pratamax.pxnet.ui.screens.DashboardScreen
 import com.pratamax.pxnet.ui.screens.DnsRulesScreen
 import com.pratamax.pxnet.ui.screens.FirewallScreen
+import com.pratamax.pxnet.ui.screens.FirewallToggleType
 import com.pratamax.pxnet.ui.screens.LogsScreen
 import com.pratamax.pxnet.ui.screens.SettingsScreen
 import com.pratamax.pxnet.ui.screens.ToolsScreen
@@ -59,6 +62,8 @@ fun PxNetApp(
     updater: GitHubUpdater,
     onRequestStartVpn: () -> Unit,
     onRequestStopVpn: () -> Unit,
+    onPauseVpn: (Int) -> Unit,
+    onResumeVpn: () -> Unit,
     onReloadVpn: () -> Unit
 ) {
     val context = LocalContext.current
@@ -93,7 +98,6 @@ fun PxNetApp(
         if (reloadVpn) onReloadVpn()
     }
 
-    // SAF Backup Export (.pxnet)
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
@@ -110,7 +114,6 @@ fun PxNetApp(
         }
     }
 
-    // SAF Backup Import (.pxnet)
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -122,6 +125,7 @@ fun PxNetApp(
                 store.importJson(raw).getOrThrow()
             }.onSuccess { restored ->
                 config = restored
+                BlocklistSyncJobService.scheduleOrCancel(context, restored.autoSyncBlocklist)
                 onReloadVpn()
                 showToast("Konfigurasi .pxnet berhasil dipulihkan")
             }.onFailure {
@@ -130,8 +134,8 @@ fun PxNetApp(
         }
     }
 
-    // Brief splash + silent startup update check
     LaunchedEffect(Unit) {
+        BlocklistSyncJobService.scheduleOrCancel(context, config.autoSyncBlocklist)
         delay(550)
         showSplash = false
         updater.checkLatestRelease().onSuccess { release ->
@@ -162,6 +166,13 @@ fun PxNetApp(
                             onBack = { showSettings = false },
                             onSelectTheme = { mode -> updateConfig(reloadVpn = false) { it.copy(themeMode = mode) } },
                             onSelectLanguage = { lang -> updateConfig(reloadVpn = false) { it.copy(language = lang) } },
+                            onToggleAutoStart = { enabled ->
+                                updateConfig(reloadVpn = false) { it.copy(autoStartOnBoot = enabled) }
+                            },
+                            onToggleAutoSync = { enabled ->
+                                updateConfig(reloadVpn = false) { it.copy(autoSyncBlocklist = enabled) }
+                                BlocklistSyncJobService.scheduleOrCancel(context, enabled)
+                            },
                             onExportBackup = { exportLauncher.launch("px-net-backup.pxnet") },
                             onImportBackup = { importLauncher.launch(arrayOf("*/*")) },
                             onCheckUpdates = {
@@ -244,8 +255,19 @@ fun PxNetApp(
                             onToggleVpn = {
                                 if (vpnState.isRunning) onRequestStopVpn() else onRequestStartVpn()
                             },
+                            onPauseVpn = { mins ->
+                                onPauseVpn(mins)
+                                showToast("Proteksi dijeda selama ${mins} menit")
+                            },
+                            onResumeVpn = {
+                                onResumeVpn()
+                                showToast("Proteksi dilanjutkan")
+                            },
                             onToggleAdblock = { enabled ->
                                 updateConfig { it.copy(adblockEnabled = enabled) }
+                            },
+                            onToggleAntiBypass = { enabled ->
+                                updateConfig { it.copy(antiBypassEnabled = enabled) }
                             },
                             onToggleLockdown = { enabled ->
                                 updateConfig { it.copy(lockdownMode = enabled) }
@@ -276,13 +298,13 @@ fun PxNetApp(
                         1 -> FirewallScreen(
                             config = config,
                             appRepository = appRepository,
-                            onToggleAppRule = { pkg, isWifi ->
+                            onToggleAppRule = { pkg, toggleType ->
                                 updateConfig { current ->
                                     val old = current.appRules[pkg] ?: AppFirewallRule()
-                                    val next = if (isWifi) {
-                                        old.copy(blockWifi = !old.blockWifi)
-                                    } else {
-                                        old.copy(blockCellular = !old.blockCellular)
+                                    val next = when (toggleType) {
+                                        FirewallToggleType.WIFI -> old.copy(blockWifi = !old.blockWifi)
+                                        FirewallToggleType.CELLULAR -> old.copy(blockCellular = !old.blockCellular)
+                                        FirewallToggleType.SCREEN_OFF -> old.copy(blockScreenOff = !old.blockScreenOff)
                                     }
                                     val mutable = current.appRules.toMutableMap()
                                     if (next.isAnyBlocked) mutable[pkg] = next else mutable.remove(pkg)
@@ -298,19 +320,34 @@ fun PxNetApp(
                         2 -> DnsRulesScreen(
                             config = config,
                             isSyncingBlocklists = isSyncingBlocklists,
+                            onSelectDnsProtocol = { proto ->
+                                updateConfig { it.copy(dnsProtocol = proto) }
+                                showToast("Protokol DNS: $proto")
+                            },
                             onSelectDnsPreset = { presetId ->
                                 updateConfig { it.copy(dnsPresetId = presetId) }
                             },
-                            onUpdateCustomDns = { doh, ip, useIp ->
+                            onUpdateCustomDns = { doh, dot, ip, useIp ->
                                 updateConfig {
                                     it.copy(
                                         dnsPresetId = "custom",
                                         customDohUrl = doh.trim(),
+                                        customDotHost = dot.trim(),
                                         customDnsIp = ip.trim(),
                                         useCustomDnsIp = useIp
                                     )
                                 }
                                 showToast("DNS Kustom disimpan")
+                            },
+                            onUpdateHomeWifi = { enabled, ssid, ip ->
+                                updateConfig {
+                                    it.copy(
+                                        homeWifiEnabled = enabled,
+                                        homeWifiSsid = ssid.trim(),
+                                        homeWifiDnsIp = ip.trim()
+                                    )
+                                }
+                                showToast(if (enabled) "Profil Wi-Fi Rumah disimpan" else "Profil Wi-Fi Rumah dinonaktifkan")
                             },
                             onToggleBlocklist = { id, enabled ->
                                 updateConfig(reloadVpn = false) { current ->
@@ -376,6 +413,24 @@ fun PxNetApp(
                                     } else {
                                         current.copy(denylist = current.denylist - domain)
                                     }
+                                }
+                            },
+                            onAddRewrite = { rawDomain, rawIp ->
+                                val cleanDom = DomainFilterEngine.normalizeDomain(rawDomain)
+                                val cleanIp = rawIp.trim()
+                                if (cleanDom == null || cleanIp.isBlank()) {
+                                    showToast("Domain atau IP target tidak valid")
+                                } else {
+                                    updateConfig { current ->
+                                        val filtered = current.dnsRewrites.filterNot { it.domain == cleanDom }
+                                        current.copy(dnsRewrites = filtered + DnsRewriteRule(cleanDom, cleanIp))
+                                    }
+                                    showToast("Rewrite: $cleanDom → $cleanIp")
+                                }
+                            },
+                            onRemoveRewrite = { rw ->
+                                updateConfig { current ->
+                                    current.copy(dnsRewrites = current.dnsRewrites.filterNot { it.domain == rw.domain })
                                 }
                             }
                         )

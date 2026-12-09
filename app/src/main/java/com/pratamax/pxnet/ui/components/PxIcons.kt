@@ -214,6 +214,26 @@ object PxIcons {
         }
     }
 
+    val ScreenOff: ImageVector by lazy {
+        icon("ScreenOff") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(20f, 14.5f)
+                curveTo(18.8f, 15.2f, 17.4f, 15.5f, 16f, 15.5f)
+                curveTo(11.6f, 15.5f, 8.5f, 12.4f, 8.5f, 8f)
+                curveTo(8.5f, 6.6f, 8.8f, 5.2f, 9.5f, 4f)
+                curveTo(6.1f, 5.1f, 4f, 8.2f, 4f, 12f)
+                curveTo(4f, 16.4f, 7.6f, 20f, 12f, 20f)
+                curveTo(15.8f, 20f, 18.9f, 17.9f, 20f, 14.5f)
+                close()
+            }
+        }
+    }
+
     private fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector {
         return ImageVector.Builder(
             name = name,

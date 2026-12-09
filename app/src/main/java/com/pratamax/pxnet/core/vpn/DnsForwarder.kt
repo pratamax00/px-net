@@ -2,14 +2,21 @@ package com.pratamax.pxnet.core.vpn
 
 import android.util.LruCache
 import com.pratamax.pxnet.core.storage.PxNetConfig
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 class DnsForwarder(
-    private val protectSocket: (DatagramSocket) -> Boolean
+    private val protectDatagram: (DatagramSocket) -> Boolean,
+    private val protectTcp: (Socket) -> Boolean = { true }
 ) {
     private data class CachedDnsEntry(
         val responseBytes: ByteArray,
@@ -29,11 +36,20 @@ class DnsForwarder(
     private var dohUrl: String? = "https://cloudflare-dns.com/dns-query"
 
     @Volatile
+    private var dotHost: String? = null
+
+    @Volatile
     private var udpFallbackIp: String = "1.1.1.1"
 
-    fun updateUpstream(config: PxNetConfig) {
-        dohUrl = config.resolveActiveDohUrl()
-        udpFallbackIp = config.resolveActiveUdpIp()
+    @Volatile
+    private var forceLocalUdp: Boolean = false
+
+    fun updateUpstream(config: PxNetConfig, currentWifiSsid: String? = null) {
+        val homeMatched = config.isHomeWifiMatched(currentWifiSsid)
+        forceLocalUdp = homeMatched
+        dohUrl = if (homeMatched) null else config.resolveActiveDohUrl()
+        dotHost = if (homeMatched) null else config.resolveActiveDotHost()
+        udpFallbackIp = config.resolveActiveUdpIp(currentWifiSsid)
         clearCache()
     }
 
@@ -61,7 +77,36 @@ class DnsForwarder(
             )
         }
 
-        // 2. Try DoH (RFC 8484 wireformat) if configured
+        // 2. If Smart Home Wi-Fi matched, go straight to local Homeserver UDP DNS
+        if (forceLocalUdp) {
+            val localResp = queryUdp(udpFallbackIp, parsed.dnsPayload)
+            if (localResp != null && localResp.size >= 12) {
+                cacheResponse(cacheKey, localResp)
+                return ForwardResult(
+                    responsePayload = localResp,
+                    fromCache = false,
+                    latencyMs = (System.currentTimeMillis() - start).coerceAtLeast(1L),
+                    upstreamUsed = "Home ($udpFallbackIp)"
+                )
+            }
+        }
+
+        // 3. Try DoT (RFC 7858 port 853) if selected
+        val activeDot = dotHost
+        if (!activeDot.isNullOrBlank()) {
+            val dotResp = queryDot(activeDot, parsed.dnsPayload)
+            if (dotResp != null && dotResp.size >= 12) {
+                cacheResponse(cacheKey, dotResp)
+                return ForwardResult(
+                    responsePayload = dotResp,
+                    fromCache = false,
+                    latencyMs = (System.currentTimeMillis() - start).coerceAtLeast(1L),
+                    upstreamUsed = "DoT 853"
+                )
+            }
+        }
+
+        // 4. Try DoH (RFC 8484 wireformat) if configured
         val activeDoh = dohUrl
         if (!activeDoh.isNullOrBlank()) {
             val dohResp = queryDoh(activeDoh, parsed.dnsPayload)
@@ -76,7 +121,7 @@ class DnsForwarder(
             }
         }
 
-        // 3. Fallback to protected UDP DNS
+        // 5. Fallback to protected UDP DNS
         val udpResp = queryUdp(udpFallbackIp, parsed.dnsPayload)
         if (udpResp != null && udpResp.size >= 12) {
             cacheResponse(cacheKey, udpResp)
@@ -98,7 +143,7 @@ class DnsForwarder(
 
     private fun cacheResponse(key: String, response: ByteArray) {
         val rcode = response[3].toInt() and 0x0F
-        if (rcode != 0) return // Only cache NOERROR
+        if (rcode != 0) return
         val ttlSec = DnsPacketCodec.extractMinTtlSeconds(response)
         cache.put(
             key,
@@ -107,6 +152,39 @@ class DnsForwarder(
                 expiresAtMs = System.currentTimeMillis() + ttlSec * 1000L
             )
         )
+    }
+
+    private fun queryDot(host: String, dnsPayload: ByteArray): ByteArray? {
+        var rawSocket: Socket? = null
+        var sslSocket: SSLSocket? = null
+        return runCatching {
+            rawSocket = Socket()
+            protectTcp(rawSocket!!)
+            rawSocket!!.connect(InetSocketAddress(host, 853), 4_000)
+            rawSocket!!.soTimeout = 4_000
+
+            val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            sslSocket = factory.createSocket(rawSocket, host, 853, true) as SSLSocket
+            sslSocket!!.startHandshake()
+
+            val out = DataOutputStream(sslSocket!!.outputStream)
+            out.writeShort(dnsPayload.size)
+            out.write(dnsPayload)
+            out.flush()
+
+            val input = DataInputStream(sslSocket!!.inputStream)
+            val respLen = input.readUnsignedShort()
+            if (respLen in 12..4096) {
+                val buf = ByteArray(respLen)
+                input.readFully(buf)
+                buf
+            } else {
+                null
+            }
+        }.getOrNull().also {
+            runCatching { sslSocket?.close() }
+            runCatching { rawSocket?.close() }
+        }
     }
 
     private fun queryDoh(endpoint: String, dnsPayload: ByteArray): ByteArray? {
@@ -118,7 +196,7 @@ class DnsForwarder(
                 readTimeout = 4_000
                 setRequestProperty("Content-Type", "application/dns-message")
                 setRequestProperty("Accept", "application/dns-message")
-                setRequestProperty("User-Agent", "PX-Net/0.1.0")
+                setRequestProperty("User-Agent", "PX-Net/0.2.0")
             }
             conn.outputStream.use { it.write(dnsPayload) }
             val code = conn.responseCode
@@ -136,7 +214,7 @@ class DnsForwarder(
         var socket: DatagramSocket? = null
         return runCatching {
             socket = DatagramSocket()
-            protectSocket(socket!!)
+            protectDatagram(socket!!)
             socket!!.soTimeout = 3_500
             val address = InetAddress.getByName(dnsIp)
             val sendPacket = DatagramPacket(dnsPayload, dnsPayload.size, address, 53)

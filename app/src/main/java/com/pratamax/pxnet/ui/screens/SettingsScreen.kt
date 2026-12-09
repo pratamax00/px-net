@@ -2,7 +2,6 @@ package com.pratamax.pxnet.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -10,7 +9,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,6 +25,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -48,6 +48,8 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onSelectTheme: (String) -> Unit,
     onSelectLanguage: (String) -> Unit,
+    onToggleAutoStart: (Boolean) -> Unit,
+    onToggleAutoSync: (Boolean) -> Unit,
     onExportBackup: () -> Unit,
     onImportBackup: () -> Unit,
     onCheckUpdates: () -> Unit
@@ -76,6 +78,68 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.headlineSmall,
                     color = PxColors.TextPrimary
                 )
+            }
+        }
+
+        // Automation & System
+        item {
+            PxSectionTitle("OTOMASI & SISTEM")
+            PxCard {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Auto-Start Saat HP Menyala",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = PxColors.TextPrimary
+                            )
+                            Text(
+                                text = "Aktifkan PX-Net otomatis setelah boot ulang",
+                                fontSize = 11.sp,
+                                color = PxColors.TextMuted
+                            )
+                        }
+                        Switch(
+                            checked = config.autoStartOnBoot,
+                            onCheckedChange = onToggleAutoStart,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PxColors.OnPrimary,
+                                checkedTrackColor = PxColors.RunningGreen
+                            )
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Auto-Sync Blocklist (Wi-Fi)",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = PxColors.TextPrimary
+                            )
+                            Text(
+                                text = "Perbarui daftar blokir otomatis tiap 3 hari di Wi-Fi",
+                                fontSize = 11.sp,
+                                color = PxColors.TextMuted
+                            )
+                        }
+                        Switch(
+                            checked = config.autoSyncBlocklist,
+                            onCheckedChange = onToggleAutoSync,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PxColors.OnPrimary,
+                                checkedTrackColor = PxColors.RunningGreen
+                            )
+                        )
+                    }
+                }
             }
         }
 

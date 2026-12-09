@@ -44,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pratamax.pxnet.core.storage.DnsPresets
+import com.pratamax.pxnet.core.storage.DnsRewriteRule
 import com.pratamax.pxnet.core.storage.PxNetConfig
 import com.pratamax.pxnet.ui.components.PxCard
 import com.pratamax.pxnet.ui.components.PxIcons
@@ -55,18 +56,27 @@ import com.pratamax.pxnet.ui.theme.PxStr
 fun DnsRulesScreen(
     config: PxNetConfig,
     isSyncingBlocklists: Boolean,
+    onSelectDnsProtocol: (String) -> Unit,
     onSelectDnsPreset: (String) -> Unit,
-    onUpdateCustomDns: (dohUrl: String, dnsIp: String, useIp: Boolean) -> Unit,
+    onUpdateCustomDns: (dohUrl: String, dotHost: String, dnsIp: String, useIp: Boolean) -> Unit,
+    onUpdateHomeWifi: (enabled: Boolean, ssid: String, dnsIp: String) -> Unit,
     onToggleBlocklist: (id: String, enabled: Boolean) -> Unit,
     onSyncBlocklists: () -> Unit,
     onAddDomainRule: (domain: String, isAllowlist: Boolean) -> Unit,
-    onRemoveDomainRule: (domain: String, isAllowlist: Boolean) -> Unit
+    onRemoveDomainRule: (domain: String, isAllowlist: Boolean) -> Unit,
+    onAddRewrite: (domain: String, targetIp: String) -> Unit,
+    onRemoveRewrite: (DnsRewriteRule) -> Unit
 ) {
     val s = PxStr.current
     var customDoh by remember(config.customDohUrl) { mutableStateOf(config.customDohUrl) }
+    var customDot by remember(config.customDotHost) { mutableStateOf(config.customDotHost) }
     var customIp by remember(config.customDnsIp) { mutableStateOf(config.customDnsIp) }
+    var homeSsid by remember(config.homeWifiSsid) { mutableStateOf(config.homeWifiSsid) }
+    var homeIp by remember(config.homeWifiDnsIp) { mutableStateOf(config.homeWifiDnsIp) }
     var ruleTabAllow by remember { mutableStateOf(false) }
     var domainInput by remember { mutableStateOf("") }
+    var rewriteDomain by remember { mutableStateOf("") }
+    var rewriteIp by remember { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier
@@ -81,6 +91,26 @@ fun DnsRulesScreen(
                 style = MaterialTheme.typography.headlineSmall,
                 color = PxColors.TextPrimary
             )
+        }
+
+        // DNS Protocol Selector (DoH / DoT 853 / UDP)
+        item {
+            PxSectionTitle("PROTOKOL DNS")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("DOH" to "DoH (HTTPS)", "DOT" to "DoT (853)", "UDP" to "UDP (53)").forEach { (proto, label) ->
+                    FilterChip(
+                        selected = config.dnsProtocol.equals(proto, ignoreCase = true),
+                        onClick = { onSelectDnsProtocol(proto) },
+                        label = { Text(label, fontSize = 12.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = PxColors.Primary,
+                            selectedLabelColor = PxColors.OnPrimary,
+                            containerColor = PxColors.Surface,
+                            labelColor = PxColors.TextSecondary
+                        )
+                    )
+                }
+            }
         }
 
         // Upstream DNS Presets
@@ -156,7 +186,7 @@ fun DnsRulesScreen(
                             Switch(
                                 checked = config.useCustomDnsIp,
                                 onCheckedChange = { useIp ->
-                                    onUpdateCustomDns(customDoh, customIp, useIp)
+                                    onUpdateCustomDns(customDoh, customDot, customIp, useIp)
                                 },
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = PxColors.OnPrimary,
@@ -165,11 +195,25 @@ fun DnsRulesScreen(
                             )
                         }
 
-                        if (config.useCustomDnsIp) {
+                        if (config.useCustomDnsIp || config.dnsProtocol.equals("UDP", ignoreCase = true)) {
                             OutlinedTextField(
                                 value = customIp,
                                 onValueChange = { customIp = it },
                                 placeholder = { Text(s.customDnsIpHint, color = PxColors.TextMuted) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = PxColors.Primary,
+                                    unfocusedBorderColor = PxColors.Border,
+                                    focusedTextColor = PxColors.TextPrimary,
+                                    unfocusedTextColor = PxColors.TextPrimary
+                                )
+                            )
+                        } else if (config.dnsProtocol.equals("DOT", ignoreCase = true)) {
+                            OutlinedTextField(
+                                value = customDot,
+                                onValueChange = { customDot = it },
+                                placeholder = { Text("Host DoT (mis. dns.adguard-dns.com)", color = PxColors.TextMuted) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                                 colors = OutlinedTextFieldDefaults.colors(
@@ -196,7 +240,7 @@ fun DnsRulesScreen(
                         }
 
                         Button(
-                            onClick = { onUpdateCustomDns(customDoh, customIp, config.useCustomDnsIp) },
+                            onClick = { onUpdateCustomDns(customDoh, customDot, customIp, config.useCustomDnsIp) },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = PxColors.Primary,
                                 contentColor = PxColors.OnPrimary
@@ -205,6 +249,161 @@ fun DnsRulesScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("Simpan DNS Kustom", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Smart Wi-Fi SSID Profile (Homeserver-Aware)
+        item {
+            PxSectionTitle("SMART HOME WI-FI (HOMESERVER)")
+            PxCard {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Otomatis DNS Lokal di Wi-Fi Rumah",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = PxColors.TextPrimary
+                            )
+                            Text(
+                                text = "Pakai AdGuard Home/Pi-hole lokal saat di SSID rumah",
+                                fontSize = 11.sp,
+                                color = PxColors.TextMuted
+                            )
+                        }
+                        Switch(
+                            checked = config.homeWifiEnabled,
+                            onCheckedChange = { enabled -> onUpdateHomeWifi(enabled, homeSsid, homeIp) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = PxColors.OnPrimary,
+                                checkedTrackColor = PxColors.RunningGreen
+                            )
+                        )
+                    }
+
+                    if (config.homeWifiEnabled) {
+                        OutlinedTextField(
+                            value = homeSsid,
+                            onValueChange = { homeSsid = it },
+                            placeholder = { Text("Nama SSID Wi-Fi Rumah", color = PxColors.TextMuted) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = PxColors.Primary,
+                                unfocusedBorderColor = PxColors.Border,
+                                focusedTextColor = PxColors.TextPrimary,
+                                unfocusedTextColor = PxColors.TextPrimary
+                            )
+                        )
+                        OutlinedTextField(
+                            value = homeIp,
+                            onValueChange = { homeIp = it },
+                            placeholder = { Text("IP DNS Homeserver (mis. 192.168.31.254)", color = PxColors.TextMuted) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = PxColors.Primary,
+                                unfocusedBorderColor = PxColors.Border,
+                                focusedTextColor = PxColors.TextPrimary,
+                                unfocusedTextColor = PxColors.TextPrimary
+                            )
+                        )
+                        Button(
+                            onClick = { onUpdateHomeWifi(true, homeSsid, homeIp) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = PxColors.Primary,
+                                contentColor = PxColors.OnPrimary
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Simpan Profil Wi-Fi Rumah", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Local DNS Rewrites (Custom Hosts)
+        item {
+            PxSectionTitle("LOCAL DNS REWRITES (HOSTS LOKAL)")
+            PxCard {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = rewriteDomain,
+                            onValueChange = { rewriteDomain = it },
+                            placeholder = { Text("jellyfin.home", color = PxColors.TextMuted, fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = PxColors.Primary,
+                                unfocusedBorderColor = PxColors.Border,
+                                focusedTextColor = PxColors.TextPrimary,
+                                unfocusedTextColor = PxColors.TextPrimary
+                            )
+                        )
+                        OutlinedTextField(
+                            value = rewriteIp,
+                            onValueChange = { rewriteIp = it },
+                            placeholder = { Text("192.168.31.254", color = PxColors.TextMuted, fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = PxColors.Primary,
+                                unfocusedBorderColor = PxColors.Border,
+                                focusedTextColor = PxColors.TextPrimary,
+                                unfocusedTextColor = PxColors.TextPrimary
+                            )
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            if (rewriteDomain.isNotBlank() && rewriteIp.isNotBlank()) {
+                                onAddRewrite(rewriteDomain, rewriteIp)
+                                rewriteDomain = ""
+                                rewriteIp = ""
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = PxColors.Primary,
+                            contentColor = PxColors.OnPrimary
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Tambah DNS Rewrite", fontWeight = FontWeight.SemiBold)
+                    }
+
+                    config.dnsRewrites.forEach { rw ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "${rw.domain} → ${rw.targetIp}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = PxColors.RunningGreen,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { onRemoveRewrite(rw) },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Remove",
+                                    tint = PxColors.TextMuted,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
                         }
                     }
                 }

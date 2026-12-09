@@ -6,21 +6,20 @@
 - [x] Setup Gradle Kotlin DSL (`arm64-v8a`, R8, Compose BOM, JDK 21) dan workflow `.github/workflows/build.yml`.
 - [x] Implementasi standar visual PX Suite: Adaptive Icon 1:1 `PX NET`, `PxSplashScreen`, 4 tema live, 3 bahasa live, `PxIcons` tanpa `material-icons-extended`, dan 120Hz senyap.
 - [x] Implementasi `PxNetVpnService` (Hybrid Firewall per-app + IPv4/UDP DNS intercept + `DnsPacketCodec` + `DnsForwarder` DoH/UDP + TTL Cache).
-- [x] Implementasi `DomainFilterEngine` (built-in blocklist, remote blocklist downloader & parser, custom Allowlist/Denylist dengan subdomain matching).
-- [x] Implementasi `DnsLogRepository` & layar **Log** dengan aksi 1-tap Blokir/Izinkan.
-- [x] Implementasi `NetworkToolkit` (Ping, DNS Lookup, Port Scanner, LAN Scanner, Wake-on-LAN + perangkat tersimpan).
-- [x] Implementasi `PxNetStore` (`schemaVersion = 1`, ekspor/impor `.pxnet`) dan `GitHubUpdater`.
-- [x] Unit tests (`DnsPacketCodecTest`, `DomainFilterEngineTest`, `PxNetStoreAndUpdaterTest`).
-- [x] Sinkronisasi desain `design/px-net.figcraft` dan ekspor `design/preview.png`.
+- [x] Implementasi `DomainFilterEngine`, `DnsLogRepository`, `NetworkToolkit`, `PxNetStore`, `GitHubUpdater`, unit tests, dan desain FigCraft.
 
-## Fase 2 — Peningkatan Power-User (`v0.2.0`) `[RENCANA]`
+## Fase 2 — Power-User & Homelab Upgrade (`v0.2.0`) `[SELESAI]`
 
-- [ ] Android Quick Settings Tile (toggle proteksi PX-Net langsung dari bilah notifikasi).
-- [ ] Dukungan DNS-over-TLS (DoT port 853) dan IPv6 DNS (`AAAA` routing TUN).
-- [ ] Auto-start saat boot (`BOOT_COMPLETED` receiver opsional).
+- [x] Android Quick Settings Tile (`PxNetTileService`) dan Auto-Start saat boot (`BootReceiver`).
+- [x] Jeda sementara (`5m` / `15m` / `1j`) dengan auto-resume dan aksi notifikasi.
+- [x] Dukungan DNS-over-TLS (**DoT port 853**), **Smart Home Wi-Fi SSID Profile**, **Local DNS Rewrites** (synthetic `A` record), dan **Anti-Bypass DoH/Canary**.
+- [x] **Screen-Off Firewall** per aplikasi dan penjadwalan **Auto-Sync Blocklist** via native Android `JobScheduler`.
+- [x] **Live Speed Meter** (`TrafficStats`) di Dashboard & notifikasi persistent + **Top Blocked Trackers** analytics.
+- [x] Upgrade Network Toolkit: **Wi-Fi Signal & Public IP Analyzer**, **HTTP/SSL Certificate Inspector**, dan 1-tap Port Scan dari LAN Scanner.
+- [x] Sinkronisasi desain `design/px-net.figcraft` + `design/preview.png` dan unit tests v2.
 
 ## Fase 3 — Menuju `v1.0.0` `[RENCANA]`
 
-- [ ] Jadwal pembaruan otomatis blocklist lewat `WorkManager`.
-- [ ] Profil aturan per-jaringan (mis. otomatis ganti ke AdGuard Home saat terhubung ke SSID Wi-Fi rumah).
+- [ ] Dukungan routing IPv6 TUN penuh (`AAAA` native IPv6 interface).
+- [ ] Statistik pemakaian kuota historis per-aplikasi (`NetworkStatsManager`).
 - [ ] Eksplorasi upstream SOCKS5 / WireGuard opsional untuk kompatibilitas multi-VPN.

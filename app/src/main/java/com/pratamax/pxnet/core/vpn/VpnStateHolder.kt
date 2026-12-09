@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 enum class ActiveNetworkType {
@@ -15,6 +16,7 @@ enum class ActiveNetworkType {
 
 enum class DnsQueryStatus {
     ALLOWED,
+    REWRITE,
     BLOCKED,
     CACHED,
     ERROR
@@ -32,16 +34,30 @@ data class DnsLogEntry(
 )
 
 @Immutable
+data class TopBlockedItem(
+    val domain: String,
+    val count: Long
+)
+
+@Immutable
 data class VpnRuntimeState(
     val isRunning: Boolean = false,
+    val isPaused: Boolean = false,
+    val pausedUntilMs: Long = 0L,
     val startedAtMs: Long = 0L,
     val activeNetwork: ActiveNetworkType = ActiveNetworkType.WIFI,
+    val currentWifiSsid: String = "",
+    val homeProfileActive: Boolean = false,
+    val screenOffActive: Boolean = false,
     val activeDnsLabel: String = "Cloudflare",
     val blockedAppsCount: Int = 0,
     val totalQueries: Long = 0L,
     val blockedQueries: Long = 0L,
     val cachedQueries: Long = 0L,
-    val totalBlocklistDomains: Int = DomainFilterEngine.BUILTIN_AD_DOMAINS.size
+    val totalBlocklistDomains: Int = DomainFilterEngine.BUILTIN_AD_DOMAINS.size,
+    val downloadBytesPerSec: Long = 0L,
+    val uploadBytesPerSec: Long = 0L,
+    val topBlockedDomains: List<TopBlockedItem> = emptyList()
 ) {
     val blockRatePercent: Int
         get() = if (totalQueries <= 0L) 0 else ((blockedQueries * 100L) / totalQueries).toInt().coerceIn(0, 100)
@@ -50,6 +66,7 @@ data class VpnRuntimeState(
 object VpnStateHolder {
     private const val MAX_LOG_ENTRIES = 400
     private val nextId = AtomicLong(1L)
+    private val blockedDomainCounts = ConcurrentHashMap<String, Long>()
 
     private val _state = MutableStateFlow(VpnRuntimeState())
     val state: StateFlow<VpnRuntimeState> = _state.asStateFlow()
@@ -87,11 +104,22 @@ object VpnStateHolder {
         }
         _logs.value = updated
 
+        var topList = _state.value.topBlockedDomains
+        if (status == DnsQueryStatus.BLOCKED) {
+            val prev = blockedDomainCounts[domain] ?: 0L
+            blockedDomainCounts[domain] = prev + 1L
+            topList = blockedDomainCounts.entries
+                .sortedByDescending { it.value }
+                .take(10)
+                .map { TopBlockedItem(it.key, it.value) }
+        }
+
         val st = _state.value
         _state.value = st.copy(
             totalQueries = st.totalQueries + 1L,
             blockedQueries = if (status == DnsQueryStatus.BLOCKED) st.blockedQueries + 1L else st.blockedQueries,
-            cachedQueries = if (status == DnsQueryStatus.CACHED) st.cachedQueries + 1L else st.cachedQueries
+            cachedQueries = if (status == DnsQueryStatus.CACHED) st.cachedQueries + 1L else st.cachedQueries,
+            topBlockedDomains = topList
         )
     }
 
@@ -102,10 +130,21 @@ object VpnStateHolder {
 
     @Synchronized
     fun resetStats() {
+        blockedDomainCounts.clear()
         _state.value = _state.value.copy(
             totalQueries = 0L,
             blockedQueries = 0L,
-            cachedQueries = 0L
+            cachedQueries = 0L,
+            topBlockedDomains = emptyList()
         )
+    }
+
+    fun formatSpeed(bytesPerSec: Long): String {
+        val kb = bytesPerSec / 1024.0
+        return when {
+            kb < 1.0 -> "${bytesPerSec} B/s"
+            kb < 1024.0 -> String.format("%.1f KB/s", kb)
+            else -> String.format("%.2f MB/s", kb / 1024.0)
+        }
     }
 }

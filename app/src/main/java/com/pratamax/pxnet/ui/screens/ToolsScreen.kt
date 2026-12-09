@@ -42,16 +42,19 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pratamax.pxnet.core.storage.PxNetConfig
 import com.pratamax.pxnet.core.storage.WolDevice
 import com.pratamax.pxnet.core.tools.DnsLookupResult
+import com.pratamax.pxnet.core.tools.HttpSslResult
 import com.pratamax.pxnet.core.tools.LanDeviceItem
 import com.pratamax.pxnet.core.tools.NetworkToolkit
 import com.pratamax.pxnet.core.tools.PingResult
 import com.pratamax.pxnet.core.tools.PortScanItem
+import com.pratamax.pxnet.core.tools.WifiAnalyzerInfo
 import com.pratamax.pxnet.ui.components.PxCard
 import com.pratamax.pxnet.ui.theme.PxColors
 import com.pratamax.pxnet.ui.theme.PxStr
@@ -65,20 +68,21 @@ fun ToolsScreen(
     onNotify: (String) -> Unit
 ) {
     val s = PxStr.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var activeTool by remember { mutableStateOf("PING") }
+    var activeTool by remember { mutableStateOf("WIFI") }
 
-    // Tool states
     var targetHost by remember { mutableStateOf("1.1.1.1") }
     var isBusy by remember { mutableStateOf(false) }
 
+    var wifiInfo by remember { mutableStateOf<WifiAnalyzerInfo?>(null) }
+    var httpSslResult by remember { mutableStateOf<HttpSslResult?>(null) }
     var pingResult by remember { mutableStateOf<PingResult?>(null) }
     var dnsResult by remember { mutableStateOf<DnsLookupResult?>(null) }
     var portResults by remember { mutableStateOf<List<PortScanItem>>(emptyList()) }
     var lanDevices by remember { mutableStateOf<List<LanDeviceItem>>(emptyList()) }
     var lanProgress by remember { mutableFloatStateOf(0f) }
 
-    // WoL inputs
     var wolName by remember { mutableStateOf("") }
     var wolMac by remember { mutableStateOf("") }
     var wolBroadcast by remember { mutableStateOf("255.255.255.255") }
@@ -109,6 +113,8 @@ fun ToolsScreen(
 
         item {
             val tools = listOf(
+                "WIFI" to "Wi-Fi",
+                "SSL" to "HTTP/SSL",
                 "PING" to s.toolPing,
                 "DNS" to s.toolDnsLookup,
                 "PORT" to s.toolPortScan,
@@ -133,14 +139,76 @@ fun ToolsScreen(
         }
 
         when (activeTool) {
-            "PING", "DNS", "PORT" -> {
+            "WIFI" -> {
+                item {
+                    PxCard {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                text = "Analisis Sinyal Wi-Fi, Gateway & IP Publik",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = PxColors.TextSecondary
+                            )
+                            Button(
+                                enabled = !isBusy,
+                                onClick = {
+                                    scope.launch {
+                                        isBusy = true
+                                        wifiInfo = NetworkToolkit.inspectWifiNetwork(context)
+                                        isBusy = false
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = PxColors.Primary,
+                                    contentColor = PxColors.OnPrimary
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                if (isBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = PxColors.OnPrimary
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                }
+                                Text("Analisis Jaringan Sekarang", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+                if (wifiInfo != null) {
+                    val info = wifiInfo!!
+                    item {
+                        PxCard(borderColor = PxColors.RunningBorder) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(info.ssid, style = MaterialTheme.typography.titleMedium, color = PxColors.TextPrimary)
+                                Text("IP Lokal: ${info.localIp}  •  Gateway: ${info.gatewayIp}", style = MaterialTheme.typography.bodyMedium, color = PxColors.TextSecondary)
+                                Text("IP Publik: ${info.publicIp}", style = MaterialTheme.typography.bodyMedium, color = PxColors.RunningGreen)
+                                Text(
+                                    text = "Sinyal: ${info.rssiDbm} dBm  •  Link: ${info.linkSpeedMbps} Mbps  •  ${info.bandLabel} (${info.frequencyMhz} MHz)",
+                                    fontSize = 12.sp,
+                                    color = PxColors.TextMuted
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            "SSL", "PING", "DNS", "PORT" -> {
                 item {
                     PxCard {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             OutlinedTextField(
                                 value = targetHost,
                                 onValueChange = { targetHost = it },
-                                placeholder = { Text(s.hostHint, color = PxColors.TextMuted) },
+                                placeholder = {
+                                    Text(
+                                        if (activeTool == "SSL") "https://github.com atau IP:Port" else s.hostHint,
+                                        color = PxColors.TextMuted
+                                    )
+                                },
                                 singleLine = true,
                                 shape = RoundedCornerShape(10.dp),
                                 colors = OutlinedTextFieldDefaults.colors(
@@ -157,6 +225,7 @@ fun ToolsScreen(
                                     scope.launch {
                                         isBusy = true
                                         when (activeTool) {
+                                            "SSL" -> httpSslResult = NetworkToolkit.inspectHttpSsl(targetHost)
                                             "PING" -> pingResult = NetworkToolkit.pingHost(targetHost)
                                             "DNS" -> dnsResult = NetworkToolkit.dnsLookup(targetHost)
                                             "PORT" -> portResults = NetworkToolkit.scanCommonPorts(targetHost)
@@ -183,6 +252,39 @@ fun ToolsScreen(
                                     text = if (activeTool == "PORT") s.scanAction else s.runAction,
                                     fontWeight = FontWeight.SemiBold
                                 )
+                            }
+                        }
+                    }
+                }
+
+                if (activeTool == "SSL" && httpSslResult != null) {
+                    val res = httpSslResult!!
+                    item {
+                        PxCard(borderColor = if (res.error == null && res.statusCode in 200..399) PxColors.RunningBorder else PxColors.Destructive) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(res.url, style = MaterialTheme.typography.titleMedium, color = PxColors.TextPrimary)
+                                if (res.error != null) {
+                                    Text(res.error, color = PxColors.Destructive, style = MaterialTheme.typography.bodyMedium)
+                                } else {
+                                    Text(
+                                        text = "HTTP ${res.statusCode}  •  ${res.latencyMs}ms  •  Server: ${res.serverHeader}",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = PxColors.RunningGreen
+                                    )
+                                    Text(
+                                        text = "SSL Issuer: ${res.sslIssuer}",
+                                        fontSize = 12.sp,
+                                        color = PxColors.TextSecondary
+                                    )
+                                    if (res.sslDaysRemaining != null) {
+                                        Text(
+                                            text = "Masa Berlaku SSL: ${res.sslDaysRemaining} hari lagi",
+                                            fontSize = 12.sp,
+                                            color = if (res.sslDaysRemaining < 14) PxColors.Warning else PxColors.RunningGreen
+                                        )
+                                    }
+                                    Text("Cipher: ${res.tlsProtocol}", fontSize = 11.sp, color = PxColors.TextMuted)
+                                }
                             }
                         }
                     }
@@ -281,7 +383,7 @@ fun ToolsScreen(
                     PxCard {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(
-                                text = "Subnet Wi-Fi Lokal (/24) • IP HP: $localIp",
+                                text = "Subnet Wi-Fi Lokal (/24) • Ketuk perangkat untuk Port Scan",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = PxColors.TextSecondary
                             )
@@ -317,7 +419,17 @@ fun ToolsScreen(
                 }
                 items(lanDevices, key = { it.ip }) { dev ->
                     Surface(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                targetHost = dev.ip
+                                activeTool = "PORT"
+                                scope.launch {
+                                    isBusy = true
+                                    portResults = NetworkToolkit.scanCommonPorts(dev.ip)
+                                    isBusy = false
+                                }
+                            },
                         shape = RoundedCornerShape(12.dp),
                         color = PxColors.Surface,
                         border = BorderStroke(1.dp, PxColors.Border)
@@ -329,7 +441,7 @@ fun ToolsScreen(
                         ) {
                             Column {
                                 Text(dev.ip, style = MaterialTheme.typography.titleMedium, color = PxColors.TextPrimary)
-                                Text(dev.hostname, fontSize = 11.sp, color = PxColors.TextMuted)
+                                Text("${dev.hostname} • Ketuk untuk Scan Port", fontSize = 11.sp, color = PxColors.TextMuted)
                             }
                             Text(
                                 text = "${dev.rttMs}ms",

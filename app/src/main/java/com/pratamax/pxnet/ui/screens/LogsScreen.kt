@@ -163,6 +163,7 @@ fun LogsScreen(
                     val statusColor = when (entry.status) {
                         DnsQueryStatus.BLOCKED -> PxColors.Destructive
                         DnsQueryStatus.CACHED -> PxColors.Warning
+                        DnsQueryStatus.REWRITE -> PxColors.RunningGreen
                         DnsQueryStatus.ALLOWED -> PxColors.RunningGreen
                         DnsQueryStatus.ERROR -> PxColors.TextMuted
                     }

@@ -63,6 +63,8 @@ class MainActivity : ComponentActivity() {
                 updater = updater,
                 onRequestStartVpn = { requestStartVpn() },
                 onRequestStopVpn = { PxNetVpnService.stop(appCtx) },
+                onPauseVpn = { mins -> PxNetVpnService.pause(appCtx, mins) },
+                onResumeVpn = { PxNetVpnService.resume(appCtx) },
                 onReloadVpn = { PxNetVpnService.reload(appCtx) }
             )
         }
