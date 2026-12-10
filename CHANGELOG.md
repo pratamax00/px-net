@@ -2,6 +2,12 @@
 
 Semua perubahan penting pada **PX-Net** dicatat di berkas ini.
 
+## [v0.3.0] — 2026-12-11
+
+- **Speed Test + Speedometer AMOLED 120Hz:** Pengujian kecepatan internet real-time (Ping, Jitter, Unduh, dan Unggah via Cloudflare Edge) lengkap dengan dial **Speedometer Canvas** animasi mulus, metrik ringkas, serta penyimpanan 15 riwayat uji terakhir.
+- **Live Ping Stream & Riwayat Log Ping:** Pemantauan paket Ping secara langsung per-paket (`#seq`, IP, RTT `ms`, timeout, packet loss %, min/avg/max/jitter) dengan pilihan jumlah paket (`4×` / `6×` / `10×` / `20×`), tombol hentikan, dan 30 riwayat log Ping tersimpan (ketuk untuk uji ulang instan).
+- **Skema Penyimpanan v3 & Desain FigCraft:** Pembaruan skema `.pxnet` (`schemaVersion = 3`, kompatibel mundur v1/v2) untuk menyimpan riwayat Speed Test & Log Ping serta sinkronisasi `design/px-net.figcraft` + `design/preview.png`.
+
 ## [v0.2.0] — 2026-12-09
 
 - **Quick Settings Tile & Auto-Start Boot:** Toggle PX-Net langsung dari bilah Quick Settings Android (`PxNetTileService`), dukungan auto-start saat perangkat menyala (`BootReceiver`), dan **Jeda Sementara (`5m` / `15m` / `1j`)** dengan pemulihan otomatis.

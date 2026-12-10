@@ -18,7 +18,13 @@
 - [x] Upgrade Network Toolkit: **Wi-Fi Signal & Public IP Analyzer**, **HTTP/SSL Certificate Inspector**, dan 1-tap Port Scan dari LAN Scanner.
 - [x] Sinkronisasi desain `design/px-net.figcraft` + `design/preview.png` dan unit tests v2.
 
-## Fase 3 — Menuju `v1.0.0` `[RENCANA]`
+## Fase 3 — Speed Test & Ping Log (`v0.3.0`) `[SELESAI]`
+
+- [x] Engine **Speed Test** real-time (Ping, Jitter, Download Mbps, Upload Mbps) + **Speedometer Gauge** Canvas AMOLED 120Hz + riwayat 15 uji terakhir.
+- [x] **Live Ping Stream** per-paket (`4×`/`6×`/`10×`/`20×`, packet loss %, jitter) + **Riwayat Log Ping** tersimpan (30 sesi, ketuk untuk uji ulang).
+- [x] Skema `.pxnet` `v3`, unit tests, dan sinkronisasi `design/px-net.figcraft` + `design/preview.png`.
+
+## Fase 4 — Menuju `v1.0.0` `[RENCANA]`
 
 - [ ] Dukungan routing IPv6 TUN penuh (`AAAA` native IPv6 interface).
 - [ ] Statistik pemakaian kuota historis per-aplikasi (`NetworkStatsManager`).

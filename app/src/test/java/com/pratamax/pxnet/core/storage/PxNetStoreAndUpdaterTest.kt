@@ -37,13 +37,20 @@ class PxNetStoreAndUpdaterTest {
             allowlist = listOf("ok.example.com"),
             denylist = listOf("ads.example.com"),
             dnsRewrites = listOf(DnsRewriteRule("jellyfin.home", "192.168.31.254")),
-            wolDevices = listOf(WolDevice("w1", "Vio", "AA:BB:CC:DD:EE:FF"))
+            wolDevices = listOf(WolDevice("w1", "Vio", "AA:BB:CC:DD:EE:FF")),
+            speedTestHistory = listOf(SpeedTestRecord("s1", 1000L, 92.5, 41.2, 14L, 2L, "Wi-Fi")),
+            pingHistory = listOf(PingLogRecord("p1", 2000L, "1.1.1.1", "1.1.1.1", 6, 6, 10L, 12L, 16L, 2L))
         )
 
         val json = PxNetStore.toJson(original)
         val restored = PxNetStore.fromJson(json)
 
-        assertEquals(2, restored.schemaVersion)
+        assertEquals(3, restored.schemaVersion)
+        assertEquals(1, restored.speedTestHistory.size)
+        assertEquals(92.5, restored.speedTestHistory[0].downloadMbps, 0.01)
+        assertEquals(1, restored.pingHistory.size)
+        assertEquals(0, restored.pingHistory[0].lossPercent)
+        assertEquals(3L, NetworkToolkit.computeJitterMs(listOf(10L, 14L, 12L)))
         assertEquals("DOT", restored.dnsProtocol)
         assertEquals("dns.adguard-dns.com", restored.customDotHost)
         assertTrue(restored.autoStartOnBoot)

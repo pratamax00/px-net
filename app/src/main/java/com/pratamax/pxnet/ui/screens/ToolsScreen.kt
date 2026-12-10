@@ -36,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -46,38 +47,66 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pratamax.pxnet.core.storage.PingLogRecord
 import com.pratamax.pxnet.core.storage.PxNetConfig
+import com.pratamax.pxnet.core.storage.SpeedTestRecord
 import com.pratamax.pxnet.core.storage.WolDevice
 import com.pratamax.pxnet.core.tools.DnsLookupResult
 import com.pratamax.pxnet.core.tools.HttpSslResult
 import com.pratamax.pxnet.core.tools.LanDeviceItem
 import com.pratamax.pxnet.core.tools.NetworkToolkit
+import com.pratamax.pxnet.core.tools.PingPacketEvent
 import com.pratamax.pxnet.core.tools.PingResult
 import com.pratamax.pxnet.core.tools.PortScanItem
+import com.pratamax.pxnet.core.tools.SpeedTestPhase
+import com.pratamax.pxnet.core.tools.SpeedTestProgress
 import com.pratamax.pxnet.core.tools.WifiAnalyzerInfo
+import com.pratamax.pxnet.core.vpn.ActiveNetworkType
+import com.pratamax.pxnet.core.vpn.VpnStateHolder
 import com.pratamax.pxnet.ui.components.PxCard
+import com.pratamax.pxnet.ui.components.PxSectionTitle
+import com.pratamax.pxnet.ui.components.SpeedometerGauge
 import com.pratamax.pxnet.ui.theme.PxColors
 import com.pratamax.pxnet.ui.theme.PxStr
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun ToolsScreen(
     config: PxNetConfig,
     onAddWolDevice: (WolDevice) -> Unit,
     onRemoveWolDevice: (String) -> Unit,
+    onSaveSpeedTest: (SpeedTestRecord) -> Unit,
+    onClearSpeedHistory: () -> Unit,
+    onSavePingLog: (PingLogRecord) -> Unit,
+    onClearPingHistory: () -> Unit,
     onNotify: (String) -> Unit
 ) {
     val s = PxStr.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var activeTool by remember { mutableStateOf("WIFI") }
+    val dateFmt = remember { SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()) }
+    val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
+    var activeTool by remember { mutableStateOf("SPEED") }
     var targetHost by remember { mutableStateOf("1.1.1.1") }
     var isBusy by remember { mutableStateOf(false) }
 
+    // Speed Test state
+    var speedProgress by remember { mutableStateOf(SpeedTestProgress()) }
+    var speedJob by remember { mutableStateOf<Job?>(null) }
+
+    // Live Ping state
+    var pingCount by remember { mutableIntStateOf(6) }
+    var pingEvents by remember { mutableStateOf<List<PingPacketEvent>>(emptyList()) }
+    var pingResult by remember { mutableStateOf<PingResult?>(null) }
+    var pingJob by remember { mutableStateOf<Job?>(null) }
+
     var wifiInfo by remember { mutableStateOf<WifiAnalyzerInfo?>(null) }
     var httpSslResult by remember { mutableStateOf<HttpSslResult?>(null) }
-    var pingResult by remember { mutableStateOf<PingResult?>(null) }
     var dnsResult by remember { mutableStateOf<DnsLookupResult?>(null) }
     var portResults by remember { mutableStateOf<List<PortScanItem>>(emptyList()) }
     var lanDevices by remember { mutableStateOf<List<LanDeviceItem>>(emptyList()) }
@@ -88,6 +117,39 @@ fun ToolsScreen(
     var wolBroadcast by remember { mutableStateOf("255.255.255.255") }
 
     val localIp = remember { NetworkToolkit.getLocalIpv4Address() ?: "-" }
+
+    fun startLivePing(hostToPing: String) {
+        pingJob?.cancel()
+        pingEvents = emptyList()
+        pingResult = null
+        isBusy = true
+        pingJob = scope.launch {
+            val res = NetworkToolkit.pingHostLive(
+                host = hostToPing,
+                count = pingCount,
+                onPacket = { ev -> pingEvents = pingEvents + ev }
+            )
+            pingResult = res
+            isBusy = false
+            val sent = pingEvents.size.coerceAtLeast(1)
+            val recv = res.rttMsList.size
+            val jitter = NetworkToolkit.computeJitterMs(res.rttMsList)
+            onSavePingLog(
+                PingLogRecord(
+                    id = "ping_${System.currentTimeMillis()}",
+                    timestampMs = System.currentTimeMillis(),
+                    host = res.host.ifBlank { hostToPing },
+                    resolvedIp = res.resolvedIp,
+                    sentCount = sent,
+                    receivedCount = recv,
+                    minMs = res.minMs,
+                    avgMs = res.avgMs,
+                    maxMs = res.maxMs,
+                    jitterMs = jitter
+                )
+            )
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -113,9 +175,10 @@ fun ToolsScreen(
 
         item {
             val tools = listOf(
+                "SPEED" to "Speed Test",
+                "PING" to s.toolPing,
                 "WIFI" to "Wi-Fi",
                 "SSL" to "HTTP/SSL",
-                "PING" to s.toolPing,
                 "DNS" to s.toolDnsLookup,
                 "PORT" to s.toolPortScan,
                 "LAN" to s.toolLanScan,
@@ -139,6 +202,342 @@ fun ToolsScreen(
         }
 
         when (activeTool) {
+            "SPEED" -> {
+                item {
+                    val running = speedProgress.phase == SpeedTestPhase.PING ||
+                        speedProgress.phase == SpeedTestPhase.DOWNLOAD ||
+                        speedProgress.phase == SpeedTestPhase.UPLOAD
+                    PxCard {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            SpeedometerGauge(
+                                mbps = speedProgress.currentMbps,
+                                phase = speedProgress.phase
+                            )
+
+                            if (running) {
+                                LinearProgressIndicator(
+                                    progress = { speedProgress.progressFraction },
+                                    color = if (speedProgress.phase == SpeedTestPhase.UPLOAD) PxColors.Warning else PxColors.RunningGreen,
+                                    trackColor = PxColors.SurfaceElevated,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+
+                            // 4 compact metric pills: Download, Upload, Ping, Jitter
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                SpeedMetricBox(
+                                    label = "Unduh",
+                                    value = String.format("%.1f", speedProgress.downloadMbps),
+                                    unit = "Mbps",
+                                    color = PxColors.RunningGreen,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                SpeedMetricBox(
+                                    label = "Unggah",
+                                    value = String.format("%.1f", speedProgress.uploadMbps),
+                                    unit = "Mbps",
+                                    color = PxColors.Warning,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                SpeedMetricBox(
+                                    label = "Ping",
+                                    value = "${speedProgress.pingMs}",
+                                    unit = "ms",
+                                    color = PxColors.TextPrimary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                SpeedMetricBox(
+                                    label = "Jitter",
+                                    value = "${speedProgress.jitterMs}",
+                                    unit = "ms",
+                                    color = PxColors.TextSecondary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            if (speedProgress.error != null) {
+                                Text(
+                                    text = speedProgress.error!!,
+                                    color = PxColors.Destructive,
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
+
+                            Button(
+                                onClick = {
+                                    if (running) {
+                                        speedJob?.cancel()
+                                        speedProgress = SpeedTestProgress(phase = SpeedTestPhase.IDLE)
+                                    } else {
+                                        speedJob = scope.launch {
+                                            val result = NetworkToolkit.runSpeedTest { prog ->
+                                                speedProgress = prog
+                                            }
+                                            if (result.phase == SpeedTestPhase.DONE) {
+                                                val netLbl = when (VpnStateHolder.state.value.activeNetwork) {
+                                                    ActiveNetworkType.WIFI -> "Wi-Fi"
+                                                    ActiveNetworkType.CELLULAR -> "Cellular"
+                                                    else -> "Network"
+                                                }
+                                                onSaveSpeedTest(
+                                                    SpeedTestRecord(
+                                                        id = "st_${System.currentTimeMillis()}",
+                                                        timestampMs = System.currentTimeMillis(),
+                                                        downloadMbps = result.downloadMbps,
+                                                        uploadMbps = result.uploadMbps,
+                                                        pingMs = result.pingMs,
+                                                        jitterMs = result.jitterMs,
+                                                        networkLabel = netLbl
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (running) PxColors.Destructive else PxColors.Primary,
+                                    contentColor = if (running) PxColors.TextPrimary else PxColors.OnPrimary
+                                ),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = if (running) "Hentikan Uji" else "Mulai Speed Test",
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (config.speedTestHistory.isNotEmpty()) {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            PxSectionTitle("RIWAYAT SPEED TEST", modifier = Modifier.padding(bottom = 0.dp))
+                            Text(
+                                text = "Hapus",
+                                fontSize = 11.sp,
+                                color = PxColors.Destructive,
+                                modifier = Modifier.clickable(onClick = onClearSpeedHistory)
+                            )
+                        }
+                    }
+                    items(config.speedTestHistory, key = { it.id }) { rec ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = PxColors.Surface,
+                            border = BorderStroke(1.dp, PxColors.Border)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column {
+                                    Text(
+                                        text = "↓ ${String.format("%.1f", rec.downloadMbps)} Mbps  •  ↑ ${String.format("%.1f", rec.uploadMbps)} Mbps",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontSize = 13.sp,
+                                        color = PxColors.TextPrimary
+                                    )
+                                    Text(
+                                        text = "Ping ${rec.pingMs}ms • Jitter ${rec.jitterMs}ms • ${rec.networkLabel}",
+                                        fontSize = 11.sp,
+                                        color = PxColors.TextMuted
+                                    )
+                                }
+                                Text(
+                                    text = dateFmt.format(Date(rec.timestampMs)),
+                                    fontSize = 11.sp,
+                                    color = PxColors.TextMuted
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            "PING" -> {
+                item {
+                    PxCard {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedTextField(
+                                value = targetHost,
+                                onValueChange = { targetHost = it },
+                                placeholder = { Text(s.hostHint, color = PxColors.TextMuted) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(10.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = PxColors.Primary,
+                                    unfocusedBorderColor = PxColors.Border,
+                                    focusedTextColor = PxColors.TextPrimary,
+                                    unfocusedTextColor = PxColors.TextPrimary
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text("Paket:", fontSize = 12.sp, color = PxColors.TextMuted)
+                                listOf(4, 6, 10, 20).forEach { cnt ->
+                                    FilterChip(
+                                        selected = pingCount == cnt,
+                                        onClick = { pingCount = cnt },
+                                        label = { Text("${cnt}×", fontSize = 11.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = PxColors.Primary,
+                                            selectedLabelColor = PxColors.OnPrimary,
+                                            containerColor = PxColors.SurfaceElevated,
+                                            labelColor = PxColors.TextSecondary
+                                        )
+                                    )
+                                }
+                            }
+                            Button(
+                                onClick = {
+                                    if (isBusy) {
+                                        pingJob?.cancel()
+                                        isBusy = false
+                                    } else if (targetHost.isNotBlank()) {
+                                        startLivePing(targetHost)
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (isBusy) PxColors.Destructive else PxColors.Primary,
+                                    contentColor = if (isBusy) PxColors.TextPrimary else PxColors.OnPrimary
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(if (isBusy) "Hentikan Ping" else "Mulai Ping Live", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+
+                // Live Packet Stream Log
+                if (pingEvents.isNotEmpty()) {
+                    item {
+                        val rtts = pingEvents.filter { it.reachable }.map { it.rttMs }
+                        val lossPct = (((pingEvents.size - rtts.size) * 100) / pingEvents.size).coerceIn(0, 100)
+                        val jitter = NetworkToolkit.computeJitterMs(rtts)
+                        PxCard(borderColor = if (lossPct == 0) PxColors.RunningBorder else PxColors.Warning) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = "Live Ping: ${pingEvents.first().host} (${pingEvents.first().resolvedIp})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = PxColors.TextPrimary
+                                )
+                                Text(
+                                    text = "Terkirim ${pingEvents.size} • Diterima ${rtts.size} • Loss ${lossPct}% • Jitter ${jitter}ms",
+                                    fontSize = 11.sp,
+                                    color = if (lossPct == 0) PxColors.RunningGreen else PxColors.Warning
+                                )
+                                if (rtts.isNotEmpty()) {
+                                    Text(
+                                        text = "Min ${rtts.min()}ms • Avg ${rtts.average().toLong()}ms • Max ${rtts.max()}ms",
+                                        fontSize = 11.sp,
+                                        color = PxColors.TextSecondary
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                pingEvents.asReversed().forEach { ev ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "#${ev.seq}  ${ev.resolvedIp}",
+                                            fontSize = 11.sp,
+                                            color = PxColors.TextSecondary
+                                        )
+                                        Text(
+                                            text = if (ev.reachable) "${ev.rttMs} ms • ${timeFmt.format(Date(ev.timestampMs))}" else "TIMEOUT",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (ev.reachable) PxColors.RunningGreen else PxColors.Destructive
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Saved Ping History Log
+                if (config.pingHistory.isNotEmpty()) {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            PxSectionTitle("RIWAYAT LOG PING (${config.pingHistory.size})", modifier = Modifier.padding(bottom = 0.dp))
+                            Text(
+                                text = "Hapus Log",
+                                fontSize = 11.sp,
+                                color = PxColors.Destructive,
+                                modifier = Modifier.clickable(onClick = onClearPingHistory)
+                            )
+                        }
+                    }
+                    items(config.pingHistory, key = { it.id }) { rec ->
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    targetHost = rec.host
+                                    startLivePing(rec.host)
+                                },
+                            shape = RoundedCornerShape(12.dp),
+                            color = PxColors.Surface,
+                            border = BorderStroke(
+                                1.dp,
+                                if (rec.lossPercent == 0) PxColors.Border else PxColors.Warning.copy(alpha = 0.5f)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${rec.host} (${rec.resolvedIp.ifBlank { "-" }})",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontSize = 13.sp,
+                                        color = PxColors.TextPrimary
+                                    )
+                                    Text(
+                                        text = "Avg ${rec.avgMs}ms (Min ${rec.minMs} / Max ${rec.maxMs}) • Loss ${rec.lossPercent}% • Jitter ${rec.jitterMs}ms",
+                                        fontSize = 11.sp,
+                                        color = if (rec.lossPercent == 0) PxColors.RunningGreen else PxColors.Warning
+                                    )
+                                }
+                                Text(
+                                    text = dateFmt.format(Date(rec.timestampMs)),
+                                    fontSize = 10.sp,
+                                    color = PxColors.TextMuted
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             "WIFI" -> {
                 item {
                     PxCard {
@@ -196,7 +595,7 @@ fun ToolsScreen(
                 }
             }
 
-            "SSL", "PING", "DNS", "PORT" -> {
+            "SSL", "DNS", "PORT" -> {
                 item {
                     PxCard {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -226,7 +625,6 @@ fun ToolsScreen(
                                         isBusy = true
                                         when (activeTool) {
                                             "SSL" -> httpSslResult = NetworkToolkit.inspectHttpSsl(targetHost)
-                                            "PING" -> pingResult = NetworkToolkit.pingHost(targetHost)
                                             "DNS" -> dnsResult = NetworkToolkit.dnsLookup(targetHost)
                                             "PORT" -> portResults = NetworkToolkit.scanCommonPorts(targetHost)
                                         }
@@ -271,11 +669,7 @@ fun ToolsScreen(
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = PxColors.RunningGreen
                                     )
-                                    Text(
-                                        text = "SSL Issuer: ${res.sslIssuer}",
-                                        fontSize = 12.sp,
-                                        color = PxColors.TextSecondary
-                                    )
+                                    Text("SSL Issuer: ${res.sslIssuer}", fontSize = 12.sp, color = PxColors.TextSecondary)
                                     if (res.sslDaysRemaining != null) {
                                         Text(
                                             text = "Masa Berlaku SSL: ${res.sslDaysRemaining} hari lagi",
@@ -284,39 +678,6 @@ fun ToolsScreen(
                                         )
                                     }
                                     Text("Cipher: ${res.tlsProtocol}", fontSize = 11.sp, color = PxColors.TextMuted)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (activeTool == "PING" && pingResult != null) {
-                    val res = pingResult!!
-                    item {
-                        PxCard(borderColor = if (res.reachable) PxColors.RunningBorder else PxColors.Destructive) {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = "${res.host} (${res.resolvedIp.ifBlank { "-" }})",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = PxColors.TextPrimary
-                                )
-                                if (res.reachable) {
-                                    Text(
-                                        text = "Min ${res.minMs}ms • Avg ${res.avgMs}ms • Max ${res.maxMs}ms",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = PxColors.RunningGreen
-                                    )
-                                    Text(
-                                        text = "Sampel: ${res.rttMsList.joinToString("ms, ")}ms",
-                                        fontSize = 12.sp,
-                                        color = PxColors.TextMuted
-                                    )
-                                } else {
-                                    Text(
-                                        text = res.error ?: "Unreachable",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = PxColors.Destructive
-                                    )
                                 }
                             }
                         }
@@ -579,6 +940,31 @@ fun ToolsScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SpeedMetricBox(
+    label: String,
+    value: String,
+    unit: String,
+    color: androidx.compose.ui.graphics.Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = PxColors.SurfaceElevated,
+        border = BorderStroke(1.dp, PxColors.Border)
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp)
+        ) {
+            Text(label, fontSize = 10.sp, color = PxColors.TextMuted)
+            Text(value, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = color)
+            Text(unit, fontSize = 9.sp, color = PxColors.TextMuted)
         }
     }
 }

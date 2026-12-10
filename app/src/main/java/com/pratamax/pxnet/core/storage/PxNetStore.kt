@@ -106,6 +106,34 @@ data class WolDevice(
 )
 
 @Immutable
+data class SpeedTestRecord(
+    val id: String,
+    val timestampMs: Long,
+    val downloadMbps: Double,
+    val uploadMbps: Double,
+    val pingMs: Long,
+    val jitterMs: Long,
+    val networkLabel: String
+)
+
+@Immutable
+data class PingLogRecord(
+    val id: String,
+    val timestampMs: Long,
+    val host: String,
+    val resolvedIp: String,
+    val sentCount: Int,
+    val receivedCount: Int,
+    val minMs: Long,
+    val avgMs: Long,
+    val maxMs: Long,
+    val jitterMs: Long
+) {
+    val lossPercent: Int
+        get() = if (sentCount <= 0) 100 else (((sentCount - receivedCount) * 100) / sentCount).coerceIn(0, 100)
+}
+
+@Immutable
 data class PxNetConfig(
     val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
     val themeMode: String = "AMOLED",
@@ -130,7 +158,9 @@ data class PxNetConfig(
     val denylist: List<String> = emptyList(),
     val dnsRewrites: List<DnsRewriteRule> = emptyList(),
     val remoteBlocklists: List<RemoteBlocklistSource> = DEFAULT_BLOCKLISTS,
-    val wolDevices: List<WolDevice> = emptyList()
+    val wolDevices: List<WolDevice> = emptyList(),
+    val speedTestHistory: List<SpeedTestRecord> = emptyList(),
+    val pingHistory: List<PingLogRecord> = emptyList()
 ) {
     fun resolveActiveDohUrl(): String? {
         if (dnsProtocol.equals("UDP", ignoreCase = true) || dnsProtocol.equals("DOT", ignoreCase = true)) {
@@ -176,7 +206,7 @@ data class PxNetConfig(
     }
 
     companion object {
-        const val CURRENT_SCHEMA_VERSION = 2
+        const val CURRENT_SCHEMA_VERSION = 3
 
         val DEFAULT_BLOCKLISTS = listOf(
             RemoteBlocklistSource(
@@ -320,6 +350,37 @@ class PxNetStore(context: Context) {
             }
             root.put("wolDevices", wolArr)
 
+            val stArr = JSONArray()
+            config.speedTestHistory.take(15).forEach { st ->
+                val o = JSONObject()
+                o.put("id", st.id)
+                o.put("timestampMs", st.timestampMs)
+                o.put("downloadMbps", st.downloadMbps)
+                o.put("uploadMbps", st.uploadMbps)
+                o.put("pingMs", st.pingMs)
+                o.put("jitterMs", st.jitterMs)
+                o.put("networkLabel", st.networkLabel)
+                stArr.put(o)
+            }
+            root.put("speedTestHistory", stArr)
+
+            val pingArr = JSONArray()
+            config.pingHistory.take(30).forEach { p ->
+                val o = JSONObject()
+                o.put("id", p.id)
+                o.put("timestampMs", p.timestampMs)
+                o.put("host", p.host)
+                o.put("resolvedIp", p.resolvedIp)
+                o.put("sentCount", p.sentCount)
+                o.put("receivedCount", p.receivedCount)
+                o.put("minMs", p.minMs)
+                o.put("avgMs", p.avgMs)
+                o.put("maxMs", p.maxMs)
+                o.put("jitterMs", p.jitterMs)
+                pingArr.put(o)
+            }
+            root.put("pingHistory", pingArr)
+
             return root.toString(2)
         }
 
@@ -417,6 +478,50 @@ class PxNetStore(context: Context) {
                 }
             }
 
+            val speedHistory = mutableListOf<SpeedTestRecord>()
+            val stArr = root.optJSONArray("speedTestHistory")
+            if (stArr != null) {
+                for (i in 0 until stArr.length()) {
+                    val o = stArr.optJSONObject(i) ?: continue
+                    speedHistory.add(
+                        SpeedTestRecord(
+                            id = o.optString("id", "st_$i"),
+                            timestampMs = o.optLong("timestampMs", 0L),
+                            downloadMbps = o.optDouble("downloadMbps", 0.0),
+                            uploadMbps = o.optDouble("uploadMbps", 0.0),
+                            pingMs = o.optLong("pingMs", 0L),
+                            jitterMs = o.optLong("jitterMs", 0L),
+                            networkLabel = o.optString("networkLabel", "Network")
+                        )
+                    )
+                }
+            }
+
+            val pingHistory = mutableListOf<PingLogRecord>()
+            val pingArr = root.optJSONArray("pingHistory")
+            if (pingArr != null) {
+                for (i in 0 until pingArr.length()) {
+                    val o = pingArr.optJSONObject(i) ?: continue
+                    val host = o.optString("host", "").trim()
+                    if (host.isNotEmpty()) {
+                        pingHistory.add(
+                            PingLogRecord(
+                                id = o.optString("id", "ping_$i"),
+                                timestampMs = o.optLong("timestampMs", 0L),
+                                host = host,
+                                resolvedIp = o.optString("resolvedIp", ""),
+                                sentCount = o.optInt("sentCount", 0),
+                                receivedCount = o.optInt("receivedCount", 0),
+                                minMs = o.optLong("minMs", 0L),
+                                avgMs = o.optLong("avgMs", 0L),
+                                maxMs = o.optLong("maxMs", 0L),
+                                jitterMs = o.optLong("jitterMs", 0L)
+                            )
+                        )
+                    }
+                }
+            }
+
             return PxNetConfig(
                 schemaVersion = root.optInt("schemaVersion", PxNetConfig.CURRENT_SCHEMA_VERSION),
                 themeMode = root.optString("themeMode", "AMOLED"),
@@ -441,7 +546,9 @@ class PxNetStore(context: Context) {
                 denylist = denylist,
                 dnsRewrites = rewrites,
                 remoteBlocklists = if (blocklists.isNotEmpty()) blocklists else PxNetConfig.DEFAULT_BLOCKLISTS,
-                wolDevices = wolDevices
+                wolDevices = wolDevices,
+                speedTestHistory = speedHistory,
+                pingHistory = pingHistory
             )
         }
     }

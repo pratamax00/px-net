@@ -470,6 +470,24 @@ fun PxNetApp(
                                     it.copy(wolDevices = it.wolDevices.filterNot { d -> d.id == id })
                                 }
                             },
+                            onSaveSpeedTest = { rec ->
+                                updateConfig(reloadVpn = false) {
+                                    it.copy(speedTestHistory = (listOf(rec) + it.speedTestHistory).take(15))
+                                }
+                            },
+                            onClearSpeedHistory = {
+                                updateConfig(reloadVpn = false) { it.copy(speedTestHistory = emptyList()) }
+                                showToast("Riwayat Speed Test dibersihkan")
+                            },
+                            onSavePingLog = { rec ->
+                                updateConfig(reloadVpn = false) {
+                                    it.copy(pingHistory = (listOf(rec) + it.pingHistory).take(30))
+                                }
+                            },
+                            onClearPingHistory = {
+                                updateConfig(reloadVpn = false) { it.copy(pingHistory = emptyList()) }
+                                showToast("Riwayat Log Ping dibersihkan")
+                            },
                             onNotify = { showToast(it) }
                         )
                     }

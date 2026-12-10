@@ -7,7 +7,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
@@ -70,6 +73,37 @@ data class WifiAnalyzerInfo(
 )
 
 @Immutable
+data class PingPacketEvent(
+    val seq: Int,
+    val host: String,
+    val resolvedIp: String,
+    val reachable: Boolean,
+    val rttMs: Long,
+    val timestampMs: Long
+)
+
+enum class SpeedTestPhase {
+    IDLE,
+    PING,
+    DOWNLOAD,
+    UPLOAD,
+    DONE,
+    ERROR
+}
+
+@Immutable
+data class SpeedTestProgress(
+    val phase: SpeedTestPhase = SpeedTestPhase.IDLE,
+    val currentMbps: Double = 0.0,
+    val downloadMbps: Double = 0.0,
+    val uploadMbps: Double = 0.0,
+    val pingMs: Long = 0L,
+    val jitterMs: Long = 0L,
+    val progressFraction: Float = 0f,
+    val error: String? = null
+)
+
+@Immutable
 data class HttpSslResult(
     val url: String,
     val statusCode: Int,
@@ -97,6 +131,239 @@ object NetworkToolkit {
         8443 to "HTTPS-Alt",
         9000 to "Portainer"
     )
+
+    suspend fun pingHostLive(
+        host: String,
+        count: Int = 6,
+        timeoutMs: Int = 2000,
+        onPacket: (PingPacketEvent) -> Unit
+    ): PingResult = withContext(Dispatchers.IO) {
+        val clean = host.trim()
+        if (clean.isEmpty()) {
+            return@withContext PingResult("", "", false, emptyList(), "Host kosong")
+        }
+        try {
+            val addr = InetAddress.getByName(clean)
+            val ip = addr.hostAddress ?: clean
+            val rtts = mutableListOf<Long>()
+            for (seq in 1..count) {
+                if (!isActive) break
+                val start = System.currentTimeMillis()
+                val ok = addr.isReachable(timeoutMs) || tryTcpReach(ip, 443, 800) || tryTcpReach(ip, 80, 800)
+                val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+                if (ok) rtts.add(elapsed)
+                withContext(Dispatchers.Main) {
+                    onPacket(
+                        PingPacketEvent(
+                            seq = seq,
+                            host = clean,
+                            resolvedIp = ip,
+                            reachable = ok,
+                            rttMs = if (ok) elapsed else 0L,
+                            timestampMs = System.currentTimeMillis()
+                        )
+                    )
+                }
+                if (seq < count && isActive) delay(450L)
+            }
+            PingResult(
+                host = clean,
+                resolvedIp = ip,
+                reachable = rtts.isNotEmpty(),
+                rttMsList = rtts,
+                error = if (rtts.isEmpty()) "Host tidak merespons (timeout)" else null
+            )
+        } catch (e: Exception) {
+            PingResult(clean, "", false, emptyList(), e.message ?: "Gagal resolve host")
+        }
+    }
+
+    fun computeJitterMs(samples: List<Long>): Long {
+        if (samples.size < 2) return 0L
+        var sumDiff = 0L
+        for (i in 1 until samples.size) {
+            sumDiff += abs(samples[i] - samples[i - 1])
+        }
+        return sumDiff / (samples.size - 1)
+    }
+
+    suspend fun runSpeedTest(
+        onUpdate: (SpeedTestProgress) -> Unit
+    ): SpeedTestProgress = withContext(Dispatchers.IO) {
+        suspend fun emit(p: SpeedTestProgress) {
+            withContext(Dispatchers.Main) { onUpdate(p) }
+        }
+
+        try {
+            // Phase 1: Ping & Jitter via Cloudflare edge
+            emit(SpeedTestProgress(phase = SpeedTestPhase.PING, progressFraction = 0.05f))
+            val pingSamples = mutableListOf<Long>()
+            for (i in 1..5) {
+                if (!isActive) break
+                val start = System.currentTimeMillis()
+                runCatching {
+                    val conn = (URL("https://speed.cloudflare.com/__down?bytes=0").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 4_000
+                        readTimeout = 4_000
+                        useCaches = false
+                        setRequestProperty("User-Agent", "PX-Net/0.3.0")
+                    }
+                    conn.responseCode
+                    conn.disconnect()
+                    val rtt = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+                    pingSamples.add(rtt)
+                }
+                val avgPing = if (pingSamples.isEmpty()) 0L else pingSamples.average().toLong()
+                val jitter = computeJitterMs(pingSamples)
+                emit(
+                    SpeedTestProgress(
+                        phase = SpeedTestPhase.PING,
+                        pingMs = avgPing,
+                        jitterMs = jitter,
+                        progressFraction = 0.05f + (i / 5f) * 0.15f
+                    )
+                )
+            }
+            val finalPing = if (pingSamples.isEmpty()) 0L else pingSamples.average().toLong()
+            val finalJitter = computeJitterMs(pingSamples)
+
+            // Phase 2: Download Speed (12 MB payload, max 7.5s)
+            emit(
+                SpeedTestProgress(
+                    phase = SpeedTestPhase.DOWNLOAD,
+                    pingMs = finalPing,
+                    jitterMs = finalJitter,
+                    progressFraction = 0.22f
+                )
+            )
+            var dlMbps = 0.0
+            run {
+                val targetBytes = 12_000_000L
+                val maxDurationMs = 7_500L
+                val conn = (URL("https://speed.cloudflare.com/__down?bytes=$targetBytes").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 6_000
+                    readTimeout = 8_000
+                    useCaches = false
+                    setRequestProperty("User-Agent", "PX-Net/0.3.0")
+                }
+                val startMs = System.currentTimeMillis()
+                var lastEmitMs = startMs
+                var totalRead = 0L
+                val buf = ByteArray(32_768)
+                conn.inputStream.use { input ->
+                    while (isActive) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        totalRead += n
+                        val now = System.currentTimeMillis()
+                        val elapsedMs = (now - startMs).coerceAtLeast(1L)
+                        dlMbps = (totalRead * 8.0) / (elapsedMs * 1000.0)
+                        if (now - lastEmitMs >= 140L) {
+                            lastEmitMs = now
+                            val frac = (elapsedMs.toFloat() / maxDurationMs.toFloat())
+                                .coerceAtLeast(totalRead.toFloat() / targetBytes.toFloat())
+                                .coerceIn(0f, 1f)
+                            emit(
+                                SpeedTestProgress(
+                                    phase = SpeedTestPhase.DOWNLOAD,
+                                    currentMbps = dlMbps,
+                                    downloadMbps = dlMbps,
+                                    pingMs = finalPing,
+                                    jitterMs = finalJitter,
+                                    progressFraction = 0.22f + frac * 0.43f
+                                )
+                            )
+                        }
+                        if (elapsedMs >= maxDurationMs) break
+                    }
+                }
+                conn.disconnect()
+            }
+
+            // Phase 3: Upload Speed (3.5 MB payload, max 6.5s)
+            emit(
+                SpeedTestProgress(
+                    phase = SpeedTestPhase.UPLOAD,
+                    currentMbps = 0.0,
+                    downloadMbps = dlMbps,
+                    pingMs = finalPing,
+                    jitterMs = finalJitter,
+                    progressFraction = 0.66f
+                )
+            )
+            var ulMbps = 0.0
+            runCatching {
+                val totalUploadBytes = 3_500_000
+                val maxDurationMs = 6_500L
+                val conn = (URL("https://speed.cloudflare.com/__up").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 6_000
+                    readTimeout = 8_000
+                    useCaches = false
+                    setChunkedStreamingMode(16_384)
+                    setRequestProperty("Content-Type", "application/octet-stream")
+                    setRequestProperty("User-Agent", "PX-Net/0.3.0")
+                }
+                val chunk = ByteArray(16_384) { (it and 0xFF).toByte() }
+                val startMs = System.currentTimeMillis()
+                var lastEmitMs = startMs
+                var totalSent = 0L
+                conn.outputStream.use { out ->
+                    while (isActive && totalSent < totalUploadBytes) {
+                        val toWrite = minOf(chunk.size.toLong(), totalUploadBytes - totalSent).toInt()
+                        out.write(chunk, 0, toWrite)
+                        out.flush()
+                        totalSent += toWrite
+                        val now = System.currentTimeMillis()
+                        val elapsedMs = (now - startMs).coerceAtLeast(1L)
+                        ulMbps = (totalSent * 8.0) / (elapsedMs * 1000.0)
+                        if (now - lastEmitMs >= 150L) {
+                            lastEmitMs = now
+                            val frac = (elapsedMs.toFloat() / maxDurationMs.toFloat())
+                                .coerceAtLeast(totalSent.toFloat() / totalUploadBytes.toFloat())
+                                .coerceIn(0f, 1f)
+                            emit(
+                                SpeedTestProgress(
+                                    phase = SpeedTestPhase.UPLOAD,
+                                    currentMbps = ulMbps,
+                                    downloadMbps = dlMbps,
+                                    uploadMbps = ulMbps,
+                                    pingMs = finalPing,
+                                    jitterMs = finalJitter,
+                                    progressFraction = 0.66f + frac * 0.32f
+                                )
+                            )
+                        }
+                        if (elapsedMs >= maxDurationMs) break
+                    }
+                }
+                runCatching { conn.responseCode }
+                conn.disconnect()
+            }
+
+            val done = SpeedTestProgress(
+                phase = SpeedTestPhase.DONE,
+                currentMbps = dlMbps,
+                downloadMbps = dlMbps,
+                uploadMbps = ulMbps,
+                pingMs = finalPing,
+                jitterMs = finalJitter,
+                progressFraction = 1f
+            )
+            emit(done)
+            done
+        } catch (e: Exception) {
+            val err = SpeedTestProgress(
+                phase = SpeedTestPhase.ERROR,
+                error = e.message ?: "Gagal menjalankan speed test"
+            )
+            emit(err)
+            err
+        }
+    }
 
     suspend fun pingHost(host: String, count: Int = 4, timeoutMs: Int = 2000): PingResult =
         withContext(Dispatchers.IO) {
